@@ -6,6 +6,10 @@ import GLib from "gi://GLib";
 import { Indicator } from "./indicator.js";
 import { Wallpaper as LegacyWallpaper } from "./modules/wallpaper.js";
 import { Wallpaper as Gnome50Wallpaper } from "./modules/wallpaper50.js";
+import {
+    NativeWallpaper,
+    findNativeBuildDir,
+} from "./modules/renderer/nativeWallpaper.js";
 import { AutoPause } from "./modules/autoPause.js";
 import { AutoSwitch } from "./modules/autoSwitch.js";
 import { WindowFilter } from "./modules/windowFilter.js";
@@ -14,41 +18,45 @@ import { debug } from "./modules/utils.js";
 
 export default class WallpaperExtension extends Extension {
     enable() {
-        this._mpvExists = GLib.find_program_in_path("mpv");
-        this._ffmpegExists = GLib.find_program_in_path('ffmpeg');
-        
-        let missing = [];
-        
-        if (!this._mpvExists) {
-            missing.push("'mpv'");
-        }
-
-        if (!this._ffmpegExists) {
-            missing.push("'ffmpeg'");
-        }
-        
-        if (missing.length > 0) {
-            let msg = "Error: Missing dependencies: " + missing.join(" and ");
-            Main.notify("Gnome Live Wallpaper", msg);
-            return;
-        }
-        
         globalThis.debug = debug;
-
         this._settings = this.getSettings("org.gnome.shell.extensions.gnome-wallpaper-engine");
-
         this._indicator = null;
 
-        this._windowFilter = new WindowFilter();
-        this._windowFilter.enable();
         const shellMajorVersion = Number.parseInt(PACKAGE_VERSION, 10);
-        const WallpaperRenderer = shellMajorVersion >= 50
-            ? Gnome50Wallpaper
-            : LegacyWallpaper;
-        this._wallpaper = new WallpaperRenderer(this, this._windowFilter);
+        const isWayland = Boolean(GLib.getenv("WAYLAND_DISPLAY"));
+        const nativeBuildDir = shellMajorVersion >= 50 && isWayland
+            ? findNativeBuildDir(this.path)
+            : null;
+
+        if (nativeBuildDir) {
+            console.log(`[WallpaperExtension] Using native DMA-BUF renderer from ${nativeBuildDir}`);
+            this._windowFilter = null;
+            this._wallpaper = new NativeWallpaper(this, nativeBuildDir);
+        } else {
+            this._mpvExists = GLib.find_program_in_path("mpv");
+            this._ffmpegExists = GLib.find_program_in_path("ffmpeg");
+
+            const missing = [];
+            if (!this._mpvExists) missing.push("'mpv'");
+            if (!this._ffmpegExists) missing.push("'ffmpeg'");
+            if (missing.length > 0) {
+                const msg = "Error: Missing dependencies: " + missing.join(" and ");
+                Main.notify("Gnome Live Wallpaper", msg);
+                return;
+            }
+
+            console.log("[WallpaperExtension] Native build not found; falling back to mpv renderer");
+            this._windowFilter = new WindowFilter();
+            this._windowFilter.enable();
+            const WallpaperRenderer = shellMajorVersion >= 50
+                ? Gnome50Wallpaper
+                : LegacyWallpaper;
+            this._wallpaper = new WallpaperRenderer(this, this._windowFilter);
+        }
+
         this._autoSwitch = new AutoSwitch(this._settings, this._wallpaper);
         this._autoSwitch.start();
-        
+
         this._indicatorSignalId = this._settings.connect(
             "changed::show-indicator",
             () => this._updateIndicatorVisibility()
@@ -61,12 +69,15 @@ export default class WallpaperExtension extends Extension {
         );
 
         this._autoStartTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
-            if (this._settings.get_boolean("autostart") && this._settings.get_string("current-wallpaper") !== "") {
+            if (
+                this._settings.get_boolean("autostart") &&
+                this._settings.get_string("current-wallpaper") !== ""
+            ) {
                 this._wallpaper.start();
             }
             return GLib.SOURCE_REMOVE;
         });
-        
+
         this._autoPause = new AutoPause(this, this._wallpaper);
         this._autoPause.start();
     }

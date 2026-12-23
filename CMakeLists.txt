@@ -158,6 +158,7 @@ target_compile_options(gwe-renderer-egl
 if(MUTTER_GNOME_FOUND)
     add_library(gwe-renderer-gnome SHARED
         native/renderer/gnome/dmabuf_content.c
+        native/renderer/gnome/frame_client.cpp
     )
     target_include_directories(gwe-renderer-gnome
         PUBLIC
@@ -167,6 +168,8 @@ if(MUTTER_GNOME_FOUND)
         PUBLIC
             PkgConfig::MUTTER_GNOME
             PkgConfig::EGL_RENDER
+        PRIVATE
+            gwe-ipc
     )
     # Needed so cogl-texture-2d.h exposes cogl_texture_2d_new_from_egl_image
     target_compile_definitions(gwe-renderer-gnome
@@ -234,10 +237,12 @@ if(MUTTER_GNOME_FOUND)
                 --output=${GWE_GIR}
                 ${CMAKE_CURRENT_SOURCE_DIR}/native/renderer/gnome/dmabuf_content.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/native/renderer/gnome/dmabuf_content.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/native/renderer/gnome/frame_client.h
             DEPENDS
                 gwe-renderer-gnome
                 ${CMAKE_CURRENT_SOURCE_DIR}/native/renderer/gnome/dmabuf_content.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/native/renderer/gnome/dmabuf_content.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/native/renderer/gnome/frame_client.h
             COMMENT "Generating GweRenderer-0.1.gir"
             VERBATIM
         )

@@ -241,7 +241,7 @@ void GStreamerPlayer::run_loop(std::string video_path) {
     GstCapsPtr target_caps(gst_caps_from_string(
         "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=XB24:0x0100000000000002"));
     g_object_set(capsfilter, "caps", target_caps.get(), nullptr);
-    g_object_set(appsink, "sync", FALSE, "max-buffers", 2, "drop", TRUE, nullptr);
+    g_object_set(appsink, "sync", TRUE, "max-buffers", 2, "drop", TRUE, nullptr);
 
     gst_bin_add_many(GST_BIN(pipeline.get()), filesrc, parsebin, postproc, capsfilter, appsink, nullptr);
     if (!gst_element_link(filesrc, parsebin) || !gst_element_link_many(postproc, capsfilter, appsink, nullptr)) {

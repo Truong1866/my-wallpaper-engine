@@ -91,19 +91,46 @@ static void gwe_dmabuf_content_paint_content (ClutterContent      *content,
     ClutterActorBox box;
     clutter_actor_get_allocation_box (actor, &box);
 
+    const float alloc_w = box.x2 - box.x1;
+    const float alloc_h = box.y2 - box.y1;
+    if (alloc_w <= 0.0f || alloc_h <= 0.0f) {
+        return;
+    }
+
     ClutterActorBox rect = {
         0.0f,
         0.0f,
-        box.x2 - box.x1,
-        box.y2 - box.y1,
+        alloc_w,
+        alloc_h,
     };
+
+    /* Aspect-fill (cover) UV crop so one shared texture fits monitors with different aspect ratios. */
+    float u1 = 0.0f;
+    float v1 = 0.0f;
+    float u2 = 1.0f;
+    float v2 = 1.0f;
+    if (self->width > 0 && self->height > 0) {
+        const float tex_aspect = (float) self->width / (float) self->height;
+        const float actor_aspect = alloc_w / alloc_h;
+        if (tex_aspect > actor_aspect) {
+            const float visible_u = actor_aspect / tex_aspect;
+            const float margin = (1.0f - visible_u) * 0.5f;
+            u1 = margin;
+            u2 = 1.0f - margin;
+        } else if (actor_aspect > tex_aspect) {
+            const float visible_v = tex_aspect / actor_aspect;
+            const float margin = (1.0f - visible_v) * 0.5f;
+            v1 = margin;
+            v2 = 1.0f - margin;
+        }
+    }
 
     g_autoptr (ClutterPaintNode) node = clutter_texture_node_new (
         self->texture,
         NULL,
         CLUTTER_SCALING_FILTER_LINEAR,
         CLUTTER_SCALING_FILTER_LINEAR);
-    clutter_paint_node_add_rectangle (node, &rect);
+    clutter_paint_node_add_texture_rectangle (node, &rect, u1, v1, u2, v2);
     clutter_paint_node_add_child (root, node);
 }
 
