@@ -108,7 +108,13 @@ export class NativeWallpaper {
         if (this._destroyed || !this._playing) return;
 
         if (!this._content) {
-            const backend = Clutter.get_default_backend();
+            const clutterContext = global.stage?.get_context?.();
+            const backend = clutterContext
+                ? clutterContext.get_backend()
+                : Clutter.get_default_backend?.();
+            if (!backend) {
+                throw new Error("Could not obtain ClutterBackend from global.stage.get_context()");
+            }
             const coglContext = backend.get_cogl_context();
             this._content = GweRenderer.DmaBufContent.new(coglContext);
             this._monitorManager = new MonitorManager(this._content);
