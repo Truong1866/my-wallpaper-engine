@@ -6,3 +6,7 @@ gnome-wallpaper-engine@gjs.com.zip
 
 # System-Müll
 .DS_Store
+
+# CMake build directories
+build/
+build-*/
