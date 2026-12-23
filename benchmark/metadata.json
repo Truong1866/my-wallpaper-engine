@@ -1,0 +1,7 @@
+{
+  "uuid": "gwe-bench-probe@local",
+  "name": "GWE Bench Probe",
+  "description": "Ghi thời điểm khung wallpaper đến và được vẽ (chỉ dùng khi benchmark)",
+  "version": 1,
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"]
+}
