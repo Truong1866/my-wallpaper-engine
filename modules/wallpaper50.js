@@ -14,9 +14,16 @@ const RENDERER_WINDOW_PREFIX = "gwe-wallpaper-";
 // Mutter skips CPU culling for actors with an active effect. Without this,
 // the off-screen source is culled as fully obscured on fractionally scaled
 // monitors, so mpv stops receiving frames and the clones freeze.
-const NoCullEffect = GObject.registerClass(
-    class NoCullEffect extends Clutter.Effect {}
+const NO_CULL_EFFECT_KEY = Symbol.for(
+    "my-wallpaper-engine.NoCullEffect"
 );
+
+const NoCullEffect =
+    globalThis[NO_CULL_EFFECT_KEY] ??
+    (globalThis[NO_CULL_EFFECT_KEY] = GObject.registerClass(
+        { GTypeName: "GweNoCullEffect" },
+        class NoCullEffect extends Clutter.Effect {}
+    ));
 
 function getMonitorBounds(monitors) {
     if (!monitors.length) return null;

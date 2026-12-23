@@ -1,6 +1,17 @@
 #!/usr/bin/env python3
-"""Lõi benchmark dùng chung cho 2 extension. Chạy qua bench_native.sh / bench_legacy.sh."""
-import argparse, csv, glob, json, os, pwd, re, shutil, signal, subprocess, sys, time
+"""Shared benchmark harness for Legacy (MPV) and Native (GStreamer/DMA-BUF) extensions."""
+import argparse
+import csv
+import glob
+import json
+import os
+import pwd
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import gwe_frames
@@ -11,22 +22,34 @@ SCHEMA = "org.gnome.shell.extensions.gnome-wallpaper-engine"
 ENGINES = ["rcs", "ccs", "vcs", "vecs", "bcs"]  # render, compute, video, video-enhance, copy
 I915 = {"render": "rcs", "compute": "ccs", "video": "vcs", "video-enhance": "vecs", "copy": "bcs"}
 
-if os.geteuid() != 0 or not os.environ.get("SUDO_UID"):
-    sys.exit("Hãy chạy bằng: sudo ./bench_native.sh (hoặc ./bench_legacy.sh)")
-UID = int(os.environ["SUDO_UID"])
-USER = pwd.getpwuid(UID)
-ENV = {"HOME": USER.pw_dir, "USER": USER.pw_name, "PATH": "/usr/local/bin:/usr/bin:/bin",
-       "XDG_RUNTIME_DIR": f"/run/user/{UID}",
-       "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{UID}/bus"}
+RAW_FIELDS = [
+    "mode", "phase", "elapsed_s", "mono_s", "sample_dt_s",
+    "video", "resolution", "codec", "fps", "t_in_clip_s",
+    *[f"gpu_{e}_pct" for e in ENGINES],
+    "gpu_shell_rcs_pct", "gpu_shell_vcs_pct", "gpu_shell_vecs_pct",
+    "gpu_renderer_rcs_pct", "gpu_renderer_vcs_pct", "gpu_renderer_vecs_pct",
+    "gpu_freq_mhz", "gpu_mem_mb", "gpu_shell_mem_mb", "gpu_renderer_mem_mb",
+    "ram_used_mb", "shell_pss_mb", "renderer_pss_mb",
+    "cpu_pct", "pkg_w", "uncore_w", "renderer_alive",
+    "delivered_fps", "presented_fps", "coalesced_in_shell",
+    "dropped_in_shell", "dropped_vs_source", "stutter_count",
+    "present_latency_ms", "frame_time_ms", "refresh_hz", "present_source",
+]
 
+ROW_SUMMARY_METRICS = [
+    *[f"gpu_{e}_pct" for e in ENGINES],
+    "gpu_shell_rcs_pct", "gpu_shell_vcs_pct", "gpu_shell_vecs_pct",
+    "gpu_renderer_rcs_pct", "gpu_renderer_vcs_pct", "gpu_renderer_vecs_pct",
+    "gpu_freq_mhz", "gpu_mem_mb", "gpu_shell_mem_mb", "gpu_renderer_mem_mb",
+    "ram_used_mb", "shell_pss_mb", "renderer_pss_mb",
+    "cpu_pct", "pkg_w", "uncore_w",
+    "delivered_fps", "presented_fps", "coalesced_in_shell",
+    "dropped_in_shell", "dropped_vs_source", "stutter_count",
+]
 
-def as_user(*cmd, check=True):
-    r = subprocess.run(cmd, user=UID, group=USER.pw_gid,
-                       extra_groups=os.getgrouplist(USER.pw_name, USER.pw_gid),
-                       env=ENV, capture_output=True, text=True)
-    if check and r.returncode:
-        sys.exit(f"Lỗi lệnh {' '.join(cmd)}:\n{r.stderr.strip()}")
-    return r.stdout.strip()
+FRAME_SUMMARY_METRICS = [
+    "paint_latency_ms", "present_latency_ms", "frame_time_ms", "switch_gap_ms",
+]
 
 
 def read(path):
@@ -41,13 +64,16 @@ def pids():
     return [p for p in os.listdir("/proc") if p.isdigit()]
 
 
-def find_procs():
+def find_procs(target_uid):
     found = {"shell": [], "mpv": [], "daemon": []}
     for p in pids():
         comm = read(f"/proc/{p}/comm").strip()
         if comm == "gnome-shell":
-            if os.path.exists(f"/proc/{p}") and os.stat(f"/proc/{p}").st_uid in (UID, 0):
-                found["shell"].append(p)
+            try:
+                if os.stat(f"/proc/{p}").st_uid in (target_uid, 0):
+                    found["shell"].append(p)
+            except OSError:
+                continue
         elif comm == "gwe-daemon":
             found["daemon"].append(p)
         elif comm == "mpv" and "gwe-wallpaper-" in read(f"/proc/{p}/cmdline"):
@@ -56,17 +82,36 @@ def find_procs():
 
 
 def pss_mb(plist):
+    if not plist:
+        return ""
     total = 0
+    found_any = False
     for p in plist:
         m = re.search(r"^Pss:\s+(\d+)", read(f"/proc/{p}/smaps_rollup"), re.M)
-        total += int(m.group(1)) if m else 0
-    return round(total / 1024, 1)
+        if m:
+            total += int(m.group(1))
+            found_any = True
+    return round(total / 1024.0, 1) if found_any else ""
+
+
+def parse_fdinfo_text(text):
+    info = {}
+    for line in text.splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            info[k.strip()] = v.strip()
+    return info
 
 
 def drm_clients():
-    """Đọc fdinfo DRM của mọi tiến trình, khử trùng theo (card, client-id)."""
+    """
+    Read DRM fdinfo across all processes, deduplicating by (drm-pdev, drm-client-id).
+
+    Deterministically retains the lowest numeric PID if multiple processes share the same
+    DRM client ID (e.g., inherited FD across fork) to prevent double-counting.
+    """
     clients = {}
-    for p in pids():
+    for p in sorted(pids(), key=int):
         try:
             fds = os.listdir(f"/proc/{p}/fd")
         except OSError:
@@ -77,153 +122,307 @@ def drm_clients():
                     continue
             except OSError:
                 continue
-            info = dict(l.split(":", 1) for l in read(f"/proc/{p}/fdinfo/{fd}").splitlines() if ":" in l)
-            info = {k: v.strip() for k, v in info.items()}
+            info = parse_fdinfo_text(read(f"/proc/{p}/fdinfo/{fd}"))
             if "drm-client-id" in info:
-                clients[(info.get("drm-pdev", ""), info["drm-client-id"])] = (p, info)
+                key = (info.get("drm-pdev", ""), info["drm-client-id"])
+                if key not in clients:
+                    clients[key] = (p, info)
     return clients
 
 
 class Gpu:
-    def __init__(self):
-        self.prev, self.last_total, self.t = {}, {}, None
+    """
+    DRM fdinfo GPU utilization and resident memory sampler.
+
+    Key correctness guarantees:
+    - Never fabricates old=0 for newly-observed (client, engine) pairs; the first sample
+      only establishes a baseline, preventing artificial 100% spikes on PID/client creation.
+    - Distinguishes missing/unexposed engines (None -> '') from genuine 0.0% utilization.
+    - Reports per-engine utilization separately (never sums RCS + VCS + VECS).
+    - Tracks system-wide and per-PID drm-resident-* memory separately.
+    """
+
+    def __init__(self, clients_fn=None, clock_ns_fn=None):
+        self._clients_fn = clients_fn or drm_clients
+        self._clock_ns_fn = clock_ns_fn or time.monotonic_ns
+        self.prev = {}
+        self.t = None
 
     def sample(self):
-        now, clients = time.monotonic_ns(), drm_clients()
-        dt = now - self.t if self.t else 0
-        busy, per_pid, mem, cur, totals = dict.fromkeys(ENGINES, 0.0), {}, 0, {}, {}
+        now = self._clock_ns_fn()
+        clients = self._clients_fn()
+        dt = (now - self.t) if self.t is not None else 0
+
+        busy = {}
+        per_pid = {}
+        mem_total = 0
+        mem_seen = False
+        per_pid_mem = {}
+        cur = {}
+
         for key, (pid, info) in clients.items():
             for k, v in info.items():
                 if k.startswith("drm-resident-"):
-                    n, *unit = v.split()
-                    mem += int(n) * {"KiB": 1024, "MiB": 1024 ** 2}.get(unit[0] if unit else "", 1)
-                if k.startswith("drm-cycles-"):      # driver xe
+                    parts = v.split()
+                    if parts and parts[0].isdigit():
+                        unit = parts[1] if len(parts) > 1 else ""
+                        bytes_val = int(parts[0]) * {"KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3}.get(unit, 1)
+                        mem_total += bytes_val
+                        mem_seen = True
+                        per_pid_mem[pid] = per_pid_mem.get(pid, 0) + bytes_val
+                    continue
+
+                if k.startswith("drm-cycles-"):  # Intel xe driver
                     eng, kind = k[11:], "cycles"
                 elif k.startswith("drm-engine-") and not k.startswith("drm-engine-capacity-"):
-                    eng, kind = k[11:], "ns"         # driver i915 / amdgpu
+                    eng, kind = k[11:], "ns"     # Intel i915 / amdgpu
                 else:
                     continue
-                value = int(v.split()[0])
-                total = int(info.get(f"drm-total-cycles-{eng}", "0").split()[0])
-                cap = int(info.get(f"drm-engine-capacity-{eng}", "1"))
-                cur[(key, eng)] = (value, total)
-                totals[(key[0], eng)] = total
-                if not dt:
+
+                parts = v.split()
+                if not parts:
                     continue
-                if (key, eng) in self.prev:
-                    old, old_total = self.prev[(key, eng)]
-                else:   # client mới (vd: mpv vừa được khởi động lại khi đổi video)
-                    old, old_total = 0, self.last_total.get((key[0], eng), 0)
-                    if kind == "cycles" and not old_total:
-                        continue
-                span = dt if kind == "ns" else total - old_total
+                try:
+                    value = int(parts[0])
+                except ValueError:
+                    continue
+
+                total_str = info.get(f"drm-total-cycles-{eng}", "0").split()
+                try:
+                    total = int(total_str[0]) if total_str else 0
+                except ValueError:
+                    total = 0
+
+                cap_str = info.get(f"drm-engine-capacity-{eng}", "1").split()
+                try:
+                    cap = max(int(cap_str[0]), 1) if cap_str else 1
+                except ValueError:
+                    cap = 1
+
+                cur[(key, eng)] = (value, total)
+
+                if dt <= 0 or (key, eng) not in self.prev:
+                    # First observation for this (client, engine): establish baseline only.
+                    continue
+
+                old_val, old_total = self.prev[(key, eng)]
+                delta_val = value - old_val
+                if delta_val < 0:
+                    # Counter reset or wrap; skip invalid sample rather than fabricating a spike.
+                    continue
+
+                span = dt if kind == "ns" else (total - old_total)
                 if span <= 0:
                     continue
-                pct = min(max((value - old) / span / cap * 100, 0), 100)
+
+                pct_val = min(max((delta_val / span) / cap * 100.0, 0.0), 100.0)
                 name = I915.get(eng, "rcs" if eng == "gfx" else eng)
-                if name in busy:
-                    busy[name] += pct
-                    per_pid[pid] = per_pid.get(pid, {})
-                    per_pid[pid][name] = per_pid[pid].get(name, 0) + pct
-        self.prev, self.last_total, self.t = cur, totals, now
-        return busy, per_pid, round(mem / 1024 ** 2, 1)
+                if name in ENGINES:
+                    busy[name] = busy.get(name, 0.0) + pct_val
+                    per_pid.setdefault(pid, {})
+                    per_pid[pid][name] = per_pid[pid].get(name, 0.0) + pct_val
+
+        self.prev = cur
+        self.t = now
+
+        # Normalize system-wide engine values: missing -> "", observed -> rounded float.
+        busy_out = {e: (round(busy[e], 2) if e in busy else "") for e in ENGINES}
+        mem_out = round(mem_total / (1024.0 ** 2), 1) if mem_seen else ""
+        per_pid_mem_mb = {p: round(b / (1024.0 ** 2), 1) for p, b in per_pid_mem.items()}
+        return busy_out, per_pid, mem_out, per_pid_mem_mb
+
+
+def aggregate_proc_engine(per_pid, proc_pids, engine):
+    """
+    Aggregate per-process engine utilization across `proc_pids`.
+
+    Returns "" if no target process is running OR none of them exposed a valid sample
+    for `engine` (distinguishing missing/unsupported from genuine 0.0%).
+    """
+    if not proc_pids:
+        return ""
+    vals = [per_pid[p][engine] for p in proc_pids if p in per_pid and engine in per_pid[p]]
+    if not vals:
+        return ""
+    return round(sum(vals), 2)
+
+
+def aggregate_proc_mem(per_pid_mem_mb, proc_pids):
+    """Aggregate per-process DRM resident memory (MiB); returns '' when unavailable."""
+    if not proc_pids:
+        return ""
+    vals = [per_pid_mem_mb[p] for p in proc_pids if p in per_pid_mem_mb]
+    if not vals:
+        return ""
+    return round(sum(vals), 1)
 
 
 def gpu_freq():
-    paths = (glob.glob("/sys/class/drm/card*/device/tile*/gt0/freq0/act_freq")
-             or glob.glob("/sys/class/drm/card*/gt_act_freq_mhz"))
-    return int(read(paths[0]) or 0) if paths else ""
+    paths = (
+        glob.glob("/sys/class/drm/card*/device/tile*/gt0/freq0/act_freq")
+        or glob.glob("/sys/class/drm/card*/gt_act_freq_mhz")
+    )
+    if not paths:
+        return ""
+    raw = read(paths[0]).strip()
+    if not raw:
+        return ""
+    try:
+        return int(raw)
+    except ValueError:
+        return ""
 
 
 class Power:
-    """Công suất từ Intel RAPL: package (cả chip) và uncore (xấp xỉ iGPU, nếu có)."""
-    def __init__(self):
-        self.zones, self.prev = {}, {}
-        for d in glob.glob("/sys/class/powercap/intel-rapl:*"):
-            name = read(f"{d}/name").strip()
-            if name.startswith("package") or name == "uncore":
-                self.zones["pkg_w" if name.startswith("package") else "uncore_w"] = d
+    """Intel RAPL energy-counter sampler: package (whole SoC) and uncore (iGPU proxy, if present)."""
+
+    def __init__(self, zones=None, read_fn=None, clock_fn=None):
+        self._read_fn = read_fn or read
+        self._clock_fn = clock_fn or time.monotonic
+        self.prev = {}
+        if zones is not None:
+            self.zones = dict(zones)
+        else:
+            self.zones = {}
+            for d in glob.glob("/sys/class/powercap/intel-rapl:*"):
+                name = self._read_fn(f"{d}/name").strip()
+                if name.startswith("package") or name == "uncore":
+                    self.zones["pkg_w" if name.startswith("package") else "uncore_w"] = d
 
     def sample(self):
         out = {"pkg_w": "", "uncore_w": ""}
         for col, d in self.zones.items():
-            e, t = int(read(f"{d}/energy_uj") or 0), time.monotonic()
+            raw_e = self._read_fn(f"{d}/energy_uj").strip()
+            if not raw_e:
+                continue
+            try:
+                e = int(raw_e)
+            except ValueError:
+                continue
+            t = self._clock_fn()
             if col in self.prev:
                 pe, pt = self.prev[col]
-                de = e - pe
-                if de < 0:
-                    de += int(read(f"{d}/max_energy_range_uj") or 0)
-                out[col] = round(de / 1e6 / (t - pt), 2)
+                dt = t - pt
+                if dt > 0:
+                    de = e - pe
+                    if de < 0:
+                        raw_max = self._read_fn(f"{d}/max_energy_range_uj").strip()
+                        try:
+                            max_e = int(raw_max) if raw_max else 0
+                        except ValueError:
+                            max_e = 0
+                        de += max_e
+                    if de >= 0:
+                        out[col] = round(de / 1e6 / dt, 2)
             self.prev[col] = (e, t)
         return out
 
 
 def cpu_times():
-    v = [int(x) for x in read("/proc/stat").split("\n")[0].split()[1:9]]
+    first_line = read("/proc/stat").split("\n")[0]
+    parts = first_line.split()[1:9]
+    if len(parts) < 5:
+        return 0, 0
+    v = [int(x) for x in parts]
     return sum(v), v[3] + v[4]
 
 
 def mem_used_mb():
     m = dict(re.findall(r"^(\w+):\s+(\d+)", read("/proc/meminfo"), re.M))
-    return round((int(m["MemTotal"]) - int(m["MemAvailable"])) / 1024, 1)
-
-
-def probe(path):
-    out = as_user("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-                  "stream=codec_name,width,height,avg_frame_rate", "-of", "json", str(path))
-    s = json.loads(out)["streams"][0]
-    a, b = s["avg_frame_rate"].split("/")
-    return {"resolution": f"{s['width']}x{s['height']}", "codec": s["codec_name"],
-            "fps": round(int(a) / int(b), 2) if int(b) else 0}
+    if "MemTotal" not in m or "MemAvailable" not in m:
+        return ""
+    return round((int(m["MemTotal"]) - int(m["MemAvailable"])) / 1024.0, 1)
 
 
 def main():
+    if os.geteuid() != 0 or not os.environ.get("SUDO_UID"):
+        sys.exit("Please run with: sudo ./bench_native.sh (or sudo ./bench_legacy.sh)")
+
+    uid = int(os.environ["SUDO_UID"])
+    user = pwd.getpwuid(uid)
+    env = {
+        "HOME": user.pw_dir,
+        "USER": user.pw_name,
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "XDG_RUNTIME_DIR": f"/run/user/{uid}",
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{uid}/bus",
+    }
+
+    def as_user(*cmd, check=True):
+        r = subprocess.run(
+            cmd,
+            user=uid,
+            group=user.pw_gid,
+            extra_groups=os.getgrouplist(user.pw_name, user.pw_gid),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if check and r.returncode:
+            sys.exit(f"Command failed ({' '.join(cmd)}):\n{r.stderr.strip()}")
+        return r.stdout.strip()
+
+    def probe(path):
+        out = as_user(
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=codec_name,width,height,avg_frame_rate",
+            "-of", "json", str(path),
+        )
+        s = json.loads(out)["streams"][0]
+        a, b = s["avg_frame_rate"].split("/")
+        return {
+            "resolution": f"{s['width']}x{s['height']}",
+            "codec": s["codec_name"],
+            "fps": round(int(a) / int(b), 2) if int(b) else 0,
+        }
+
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=UUIDS)
     ap.add_argument("--duration", type=int, default=300)
     ap.add_argument("--switch", type=int, default=30)
     ap.add_argument("--baseline", type=int, default=30)
+    ap.add_argument("--warmup", type=int, default=3,
+                    help="warm-up seconds after renderer starts before recording 'run' phase")
     ap.add_argument("--native-timer", action="store_true",
-                    help="dùng AutoSwitch của extension native thay vì script chuyển")
+                    help="use native extension AutoSwitch instead of script-driven switching")
     args = ap.parse_args()
     if args.native_timer and args.mode != "native":
-        sys.exit("--native-timer chỉ dùng cho native")
+        sys.exit("--native-timer is only supported for native mode")
 
     uuid = UUIDS[args.mode]
     here = Path(__file__).resolve().parent
-    data = Path(USER.pw_dir, ".local/share")
+    data = Path(user.pw_dir, ".local/share")
     ext_root = data / "gnome-shell/extensions"
     ext = ext_root / uuid
     probe_ext = ext_root / PROBE_UUID
     bg = data / "gnome-wallpaper-engine/backgrounds"
     if not (ext / "schemas/gschemas.compiled").exists():
-        sys.exit(f"Không thấy {ext}/schemas/gschemas.compiled (cài đúng UUID và chạy glib-compile-schemas)")
+        sys.exit(f"Missing {ext}/schemas/gschemas.compiled (install UUID and run glib-compile-schemas)")
     if args.mode == "native":
         if not any((ext / "build" / b / "gwe-daemon").exists() for b in ("release", "debug")):
-            sys.exit(f"Chưa build native trong {ext}/build/release -> extension sẽ tự rơi về mpv!")
+            sys.exit(f"Native binary not built under {ext}/build/release (extension would fall back to mpv).")
         if not (ext / "build/release/gwe-daemon").exists():
-            print("CẢNH BÁO: đang dùng bản debug, nên build release trước khi benchmark.")
+            print("WARNING: using debug native build; build release preset before final performance runs.")
 
-    # Cài hoặc cập nhật probe extension để đo FPS / dropped frames / presentation time
     probe_ext.mkdir(parents=True, exist_ok=True)
-    os.chown(probe_ext, UID, USER.pw_gid)
+    os.chown(probe_ext, uid, user.pw_gid)
     for fname in ("extension.js", "metadata.json"):
         src_file, dst_file = here / fname, probe_ext / fname
         if not src_file.exists():
-            sys.exit(f"Thiếu file probe {src_file}")
+            sys.exit(f"Missing probe file {src_file}")
         if not dst_file.exists() or src_file.read_bytes() != dst_file.read_bytes():
             shutil.copy2(src_file, dst_file)
-            os.chown(dst_file, UID, USER.pw_gid)
+            os.chown(dst_file, uid, user.pw_gid)
 
     installed = as_user("gnome-extensions", "list").split()
     if uuid not in installed:
-        sys.exit(f"GNOME chưa nhận extension {uuid}. Hãy logout/login một lần.")
+        sys.exit(f"GNOME Shell has not discovered {uuid}. Log out and back in once.")
     if PROBE_UUID not in installed:
-        sys.exit(f"Đã cài probe vào {probe_ext}. GNOME chưa nhận {PROBE_UUID} — hãy logout/login một lần rồi chạy lại.")
+        sys.exit(f"Installed probe into {probe_ext}. Log out and back in once so GNOME discovers {PROBE_UUID}.")
 
     videos = sorted((p for p in bg.glob("*.mp4") if p.stem.isdigit()), key=lambda p: int(p.stem))
     if not videos:
-        sys.exit(f"Không có 1.mp4, 2.mp4... trong {bg}")
+        sys.exit(f"No 1.mp4, 2.mp4... files found in {bg}")
     meta = {p.name: probe(p) for p in videos}
     for n, m in meta.items():
         print(f"  {n}: {m['resolution']} {m['codec']} {m['fps']}fps")
@@ -241,58 +440,94 @@ def main():
 
     disable_all()
     time.sleep(3)
-    left = find_procs()
+    left = find_procs(uid)
     if left["mpv"] or left["daemon"]:
-        sys.exit("Còn sót tiến trình mpv/gwe-daemon cũ, hãy tắt chúng (pkill) rồi chạy lại.")
+        sys.exit("Stale mpv/gwe-daemon processes still running; stop them before benchmarking.")
 
     saved = {k: gs("get", SCHEMA, k) for k in keys}
     out = here / "results"
     out.mkdir(exist_ok=True)
-    os.chown(out, UID, USER.pw_gid)
+    os.chown(out, uid, user.pw_gid)
     stamp = time.strftime("%Y%m%d_%H%M%S")
     raw = out / f"{args.mode}_{stamp}.csv"
     frames_csv = out / f"{args.mode}_{stamp}_frames.csv"
     summary = out / f"{args.mode}_{stamp}_summary.csv"
-    probe_csv = Path(ENV["XDG_RUNTIME_DIR"]) / "gwe-bench-probe.csv"
+    probe_csv = Path(env["XDG_RUNTIME_DIR"]) / "gwe-bench-probe.csv"
 
     gpu, power, rows = Gpu(), Power(), []
-    fields = ["mode", "phase", "elapsed_s", "mono_s", "video", "resolution", "codec", "fps", "t_in_clip_s",
-              *[f"gpu_{e}_pct" for e in ENGINES], "gpu_shell_rcs_pct", "gpu_renderer_rcs_pct",
-              "gpu_renderer_vcs_pct", "gpu_freq_mhz", "gpu_mem_mb", "ram_used_mb",
-              "shell_pss_mb", "renderer_pss_mb", "cpu_pct", "pkg_w", "uncore_w", "renderer_alive",
-              "delivered_fps", "presented_fps", "dropped_in_shell", "dropped_vs_source",
-              "stutter_count", "present_latency_ms", "frame_time_ms", "refresh_hz"]
 
     def record(writer, f, phase, seconds, on_tick=None):
-        gpu.sample(); power.sample()
-        prev_cpu, start = cpu_times(), time.monotonic()
+        gpu.sample()
+        power.sample()
+        prev_cpu = cpu_times()
+        start = time.monotonic()
+        prev_mono = start
         for i in range(1, seconds + 1):
-            time.sleep(max(0, start + i - time.monotonic()))
+            time.sleep(max(0.0, start + i - time.monotonic()))
             mono_now = time.monotonic()
-            busy, per_pid, gmem = gpu.sample()
-            procs, cpu = find_procs(), cpu_times()
+            sample_dt = round(mono_now - prev_mono, 6)
+            prev_mono = mono_now
+
+            busy, per_pid, gmem, per_pid_mem = gpu.sample()
+            procs = find_procs(uid)
+            cpu = cpu_times()
             rend = procs["mpv"] + procs["daemon"]
             dtot = cpu[0] - prev_cpu[0]
             video, t_clip = on_tick(i) if on_tick else ("", "")
             m = meta.get(video, {})
-            row = {"mode": args.mode, "phase": phase, "elapsed_s": i, "mono_s": round(mono_now, 6),
-                   "video": video, "resolution": m.get("resolution", ""), "codec": m.get("codec", ""),
-                   "fps": m.get("fps", ""), "t_in_clip_s": t_clip,
-                   **{f"gpu_{e}_pct": round(busy[e], 2) for e in ENGINES},
-                   "gpu_shell_rcs_pct": round(sum(per_pid.get(p, {}).get("rcs", 0) for p in procs["shell"]), 2),
-                   "gpu_renderer_rcs_pct": round(sum(per_pid.get(p, {}).get("rcs", 0) for p in rend), 2),
-                   "gpu_renderer_vcs_pct": round(sum(per_pid.get(p, {}).get("vcs", 0) for p in rend), 2),
-                   "gpu_freq_mhz": gpu_freq(), "gpu_mem_mb": gmem, "ram_used_mb": mem_used_mb(),
-                   "shell_pss_mb": pss_mb(procs["shell"]), "renderer_pss_mb": pss_mb(rend),
-                   "cpu_pct": round(100 * (1 - (cpu[1] - prev_cpu[1]) / dtot), 2) if dtot else 0,
-                   **power.sample(), "renderer_alive": int(bool(rend)),
-                   "delivered_fps": "", "presented_fps": "", "dropped_in_shell": "",
-                   "dropped_vs_source": "", "stutter_count": "", "present_latency_ms": "",
-                   "frame_time_ms": "", "refresh_hz": ""}
+
+            row = {
+                "mode": args.mode,
+                "phase": phase,
+                "elapsed_s": i,
+                "mono_s": round(mono_now, 6),
+                "sample_dt_s": sample_dt,
+                "video": video,
+                "resolution": m.get("resolution", ""),
+                "codec": m.get("codec", ""),
+                "fps": m.get("fps", ""),
+                "t_in_clip_s": t_clip,
+                **{f"gpu_{e}_pct": busy[e] for e in ENGINES},
+                "gpu_shell_rcs_pct": aggregate_proc_engine(per_pid, procs["shell"], "rcs"),
+                "gpu_shell_vcs_pct": aggregate_proc_engine(per_pid, procs["shell"], "vcs"),
+                "gpu_shell_vecs_pct": aggregate_proc_engine(per_pid, procs["shell"], "vecs"),
+                "gpu_renderer_rcs_pct": aggregate_proc_engine(per_pid, rend, "rcs"),
+                "gpu_renderer_vcs_pct": aggregate_proc_engine(per_pid, rend, "vcs"),
+                "gpu_renderer_vecs_pct": aggregate_proc_engine(per_pid, rend, "vecs"),
+                "gpu_freq_mhz": gpu_freq(),
+                "gpu_mem_mb": gmem,
+                "gpu_shell_mem_mb": aggregate_proc_mem(per_pid_mem, procs["shell"]),
+                "gpu_renderer_mem_mb": aggregate_proc_mem(per_pid_mem, rend),
+                "ram_used_mb": mem_used_mb(),
+                "shell_pss_mb": pss_mb(procs["shell"]),
+                "renderer_pss_mb": pss_mb(rend),
+                "cpu_pct": round(100.0 * (1.0 - (cpu[1] - prev_cpu[1]) / dtot), 2) if dtot > 0 else "",
+                **power.sample(),
+                "renderer_alive": int(bool(rend)),
+                "delivered_fps": "",
+                "presented_fps": "",
+                "coalesced_in_shell": "",
+                "dropped_in_shell": "",
+                "dropped_vs_source": "",
+                "stutter_count": "",
+                "present_latency_ms": "",
+                "frame_time_ms": "",
+                "refresh_hz": "",
+                "present_source": "",
+            }
             prev_cpu = cpu
-            writer.writerow(row); f.flush(); rows.append(row)
-            print(f"\r[{phase}] {i}/{seconds}s {video:8s} RCS {row['gpu_rcs_pct']:5.1f}% "
-                  f"VCS {row['gpu_vcs_pct']:5.1f}% RAM {row['ram_used_mb']:.0f}MB   ", end="", flush=True)
+            writer.writerow(row)
+            f.flush()
+            rows.append(row)
+            rcs_s = f"{row['gpu_rcs_pct']:5.1f}%" if row["gpu_rcs_pct"] != "" else "  N/A"
+            vcs_s = f"{row['gpu_vcs_pct']:5.1f}%" if row["gpu_vcs_pct"] != "" else "  N/A"
+            vecs_s = f"{row['gpu_vecs_pct']:5.1f}%" if row["gpu_vecs_pct"] != "" else "  N/A"
+            print(
+                f"\r[{phase}] {i}/{seconds}s {video:8s} RCS {rcs_s} VCS {vcs_s} VECS {vecs_s} "
+                f"RAM {row['ram_used_mb']}MB   ",
+                end="",
+                flush=True,
+            )
         print()
         return start
 
@@ -308,10 +543,10 @@ def main():
             gs("set", SCHEMA, "shuffle-playlist", "false")
             gs("set", SCHEMA, "switch-interval-seconds", str(args.switch))
 
-        print(f"\nMở sẵn các app cần thiết. Bắt đầu đo sau 10s (baseline {args.baseline}s)...")
+        print(f"\nStarting in 10s (baseline {args.baseline}s, warmup {args.warmup}s, run {args.duration}s)...")
         time.sleep(10)
         with open(raw, "w", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=fields)
+            w = csv.DictWriter(f, fieldnames=RAW_FIELDS)
             w.writeheader()
             record(w, f, "baseline", args.baseline)
 
@@ -322,19 +557,22 @@ def main():
             as_user("gnome-extensions", "enable", uuid)
             if args.native_timer:
                 gs("set", SCHEMA, "auto-switch-enabled", "true")
+
             want = "daemon" if args.mode == "native" else "mpv"
             for _ in range(100):
-                if find_procs()[want]:
+                if find_procs(uid)[want]:
                     break
                 time.sleep(0.1)
-            procs = find_procs()
+            procs = find_procs(uid)
             if not procs[want] or (args.mode == "native" and procs["mpv"]):
-                sys.exit(f"Renderer không đúng ({procs}). Xem: journalctl --user -b | grep -i wallpaper")
+                sys.exit(f"Unexpected renderer processes ({procs}). Check: journalctl --user -b | grep -i wallpaper")
+
+            if args.warmup > 0:
+                record(w, f, "warmup", args.warmup, lambda i: (videos[0].name, i))
 
             state = {"name": videos[0].name, "since": 0}
 
             def tick(i):
-                # mẫu thứ i mô tả giây vừa qua -> ghi nhãn trước, đổi video sau
                 label = (state["name"], i - state["since"])
                 if args.native_timer:
                     now = gs("get", SCHEMA, "current-wallpaper").strip("'")
@@ -357,7 +595,7 @@ def main():
             gs("set", SCHEMA, k, v)
         for p in (raw, frames_csv, summary):
             if p.exists():
-                os.chown(p, UID, USER.pw_gid)
+                os.chown(p, uid, user.pw_gid)
 
     probe_text = read(probe_csv)
     if probe_csv.exists():
@@ -367,57 +605,45 @@ def main():
             pass
     arrivals, paints = gwe_frames.parse_probe(probe_text)
     if not arrivals and not paints:
-        print("CẢNH BÁO: probe không ghi được khung hình nào (xem: journalctl --user -b | grep -i gwe-bench-probe).")
+        print("WARNING: probe recorded 0 frame events (check: journalctl --user -b | grep -i gwe-bench-probe).")
     frames = gwe_frames.analyze(rows, arrivals, paints, flips, mode=args.mode, run_start=run_start)
 
     with open(raw, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=fields)
+        w = csv.DictWriter(f, fieldnames=RAW_FIELDS)
         w.writeheader()
         w.writerows(rows)
-    os.chown(raw, UID, USER.pw_gid)
+    os.chown(raw, uid, user.pw_gid)
 
     with open(frames_csv, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=gwe_frames.FRAME_FIELDS)
         w.writeheader()
         w.writerows(frames)
-    os.chown(frames_csv, UID, USER.pw_gid)
+    os.chown(frames_csv, uid, user.pw_gid)
 
-    row_metrics = [c for c in fields[9:] if c not in ("renderer_alive", "present_latency_ms", "frame_time_ms", "refresh_hz")]
-    frame_metrics = ["paint_latency_ms", "present_latency_ms", "frame_time_ms", "switch_gap_ms"]
-    groups = [("baseline", [r for r in rows if r["phase"] == "baseline"], []),
-              ("ALL_RUN", [r for r in rows if r["phase"] == "run"], frames)]
-    groups += [(v.name, [r for r in rows if r["video"] == v.name],
-                [fr for fr in frames if fr["video"] == v.name]) for v in videos]
+    resolutions = {name: m.get("resolution", "") for name, m in meta.items()}
+    summary_rows = gwe_frames.generate_summary_rows(
+        args.mode, rows, frames, ROW_SUMMARY_METRICS, FRAME_SUMMARY_METRICS, resolutions=resolutions
+    )
     with open(summary, "w", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["mode", "group", "resolution", "metric", "samples", "avg", "p95", "max"])
-        for name, rs, frs in groups:
-            res = meta.get(name, {}).get("resolution", "")
-            for c in row_metrics:
-                vals = sorted(r[c] for r in rs if r[c] != "")
-                if vals:
-                    w.writerow([args.mode, name, res, c, len(vals),
-                                round(sum(vals) / len(vals), 2), gwe_frames.pct(vals, 0.95), vals[-1]])
-            for c in frame_metrics:
-                vals = sorted(fr[c] for fr in frs if fr[c] != "")
-                if vals:
-                    w.writerow([args.mode, name, res, c, len(vals),
-                                round(sum(vals) / len(vals), 3), gwe_frames.pct(vals, 0.95), vals[-1]])
-    os.chown(summary, UID, USER.pw_gid)
+        w = csv.DictWriter(f, fieldnames=gwe_frames.SUMMARY_FIELDS)
+        w.writeheader()
+        w.writerows(summary_rows)
+    os.chown(summary, uid, user.pw_gid)
 
     run_rows = [r for r in rows if r["phase"] == "run"]
     if run_rows and frames:
-        avg = lambda col: round(sum(r[col] for r in run_rows if r[col] != "") / len(run_rows), 2)
-        tot = lambda col: round(sum(r[col] for r in run_rows if r[col] != ""), 1)
-        lats = sorted(fr["present_latency_ms"] for fr in frames)
-        fts = sorted(fr["frame_time_ms"] for fr in frames if fr["frame_time_ms"] != "")
-        print(f"\nTóm tắt khung hình ({args.mode}, refresh {run_rows[0]['refresh_hz']}Hz):")
-        print(f"  FPS: delivered={avg('delivered_fps')} | presented={avg('presented_fps')}")
-        print(f"  Dropped: in_shell={int(tot('dropped_in_shell'))} | vs_source={tot('dropped_vs_source')} | stutter={int(tot('stutter_count'))}")
-        print(f"  Present latency (ms): avg={round(sum(lats)/len(lats), 2)} p95={gwe_frames.pct(lats, 0.95)} max={lats[-1]}")
-        if fts:
-            print(f"  Frame time (ms):      avg={round(sum(fts)/len(fts), 2)} p95={gwe_frames.pct(fts, 0.95)} max={fts[-1]}")
-    print(f"\nXong:\n  {raw}\n  {frames_csv}\n  {summary}")
+        deliv_st = gwe_frames.compute_stats([r["delivered_fps"] for r in run_rows])
+        pres_st = gwe_frames.compute_stats([r["presented_fps"] for r in run_rows])
+        lat_st = gwe_frames.compute_stats([fr["present_latency_ms"] for fr in frames], digits=3)
+        ft_st = gwe_frames.compute_stats([fr["frame_time_ms"] for fr in frames], digits=3)
+        print(f"\nFrame summary ({args.mode}, refresh={run_rows[0]['refresh_hz']}Hz, source={run_rows[0]['present_source']}):")
+        if deliv_st and pres_st:
+            print(f"  FPS: delivered={deliv_st['mean']} | presented={pres_st['mean']}")
+        if lat_st:
+            print(f"  Present latency (ms): mean={lat_st['mean']} median={lat_st['median']} p95={lat_st['p95']} max={lat_st['max']}")
+        if ft_st:
+            print(f"  Frame time (ms):      mean={ft_st['mean']} median={ft_st['median']} p95={ft_st['p95']} max={ft_st['max']}")
+    print(f"\nDone:\n  {raw}\n  {frames_csv}\n  {summary}")
 
 
 if __name__ == "__main__":
