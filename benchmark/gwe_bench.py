@@ -103,15 +103,45 @@ def parse_fdinfo_text(text):
     return info
 
 
-def drm_clients():
-    """
-    Read DRM fdinfo across all processes, deduplicating by (drm-pdev, drm-client-id).
+LOW_PRIORITY_DRM_COMMS = {"systemd-logind", "logind", "systemd"}
+PREFERRED_DRM_COMMS = {"gnome-shell", "gwe-daemon", "mpv"}
 
-    Deterministically retains the lowest numeric PID if multiple processes share the same
-    DRM client ID (e.g., inherited FD across fork) to prevent double-counting.
+
+def client_owner_priority(pid, comm):
+    """Lower tuple wins ownership when multiple PIDs share the same (drm-pdev, drm-client-id)."""
+    if comm in PREFERRED_DRM_COMMS:
+        tier = 0
+    elif comm in LOW_PRIORITY_DRM_COMMS:
+        tier = 2
+    else:
+        tier = 1
+    return (tier, int(pid))
+
+
+def deduplicate_drm_clients(entries):
     """
-    clients = {}
+    Deduplicate raw (pid, comm, info) DRM fdinfo entries by (drm-pdev, drm-client-id).
+
+    Prevents systemd-logind (which opens /dev/dri/card0 via TakeDevice at a lower PID)
+    from stealing GNOME Shell's KMS DRM client attribution, while still counting each
+    DRM client exactly once system-wide.
+    """
+    best = {}
+    for pid, comm, info in entries:
+        if "drm-client-id" not in info:
+            continue
+        key = (info.get("drm-pdev", ""), info["drm-client-id"])
+        prio = client_owner_priority(pid, comm)
+        if key not in best or prio < best[key][0]:
+            best[key] = (prio, pid, info)
+    return {k: (pid, info) for k, (_, pid, info) in best.items()}
+
+
+def drm_clients():
+    """Read DRM fdinfo across all processes, deduplicating by (drm-pdev, drm-client-id)."""
+    entries = []
     for p in sorted(pids(), key=int):
+        comm = read(f"/proc/{p}/comm").strip()
         try:
             fds = os.listdir(f"/proc/{p}/fd")
         except OSError:
@@ -124,10 +154,8 @@ def drm_clients():
                 continue
             info = parse_fdinfo_text(read(f"/proc/{p}/fdinfo/{fd}"))
             if "drm-client-id" in info:
-                key = (info.get("drm-pdev", ""), info["drm-client-id"])
-                if key not in clients:
-                    clients[key] = (p, info)
-    return clients
+                entries.append((p, comm, info))
+    return deduplicate_drm_clients(entries)
 
 
 class Gpu:
@@ -154,11 +182,13 @@ class Gpu:
         dt = (now - self.t) if self.t is not None else 0
 
         busy = {}
+        incomplete_engines = set()
         per_pid = {}
         mem_total = 0
         mem_seen = False
         per_pid_mem = {}
         cur = {}
+        self.last_clamped = []
 
         for key, (pid, info) in clients.items():
             for k, v in info.items():
@@ -199,24 +229,32 @@ class Gpu:
                 except ValueError:
                     cap = 1
 
+                name = I915.get(eng, "rcs" if eng == "gfx" else eng)
                 cur[(key, eng)] = (value, total)
 
                 if dt <= 0 or (key, eng) not in self.prev:
                     # First observation for this (client, engine): establish baseline only.
+                    # Mark system-wide engine incomplete on transition ticks so idle clients
+                    # do not bias system-wide means downward with 0.0%.
+                    if dt > 0 and name in ENGINES:
+                        incomplete_engines.add(name)
                     continue
 
                 old_val, old_total = self.prev[(key, eng)]
                 delta_val = value - old_val
                 if delta_val < 0:
-                    # Counter reset or wrap; skip invalid sample rather than fabricating a spike.
+                    if name in ENGINES:
+                        incomplete_engines.add(name)
                     continue
 
                 span = dt if kind == "ns" else (total - old_total)
                 if span <= 0:
                     continue
 
-                pct_val = min(max((delta_val / span) / cap * 100.0, 0.0), 100.0)
-                name = I915.get(eng, "rcs" if eng == "gfx" else eng)
+                raw_pct = (delta_val / span) / cap * 100.0
+                if raw_pct > 105.0:
+                    self.last_clamped.append((pid, name, round(raw_pct, 2)))
+                pct_val = min(max(raw_pct, 0.0), 100.0)
                 if name in ENGINES:
                     busy[name] = busy.get(name, 0.0) + pct_val
                     per_pid.setdefault(pid, {})
@@ -225,8 +263,11 @@ class Gpu:
         self.prev = cur
         self.t = now
 
-        # Normalize system-wide engine values: missing -> "", observed -> rounded float.
-        busy_out = {e: (round(busy[e], 2) if e in busy else "") for e in ENGINES}
+        # Normalize system-wide engine values: missing/incomplete -> "", observed -> rounded float.
+        busy_out = {
+            e: ("" if (e not in busy or e in incomplete_engines) else round(busy[e], 2))
+            for e in ENGINES
+        }
         mem_out = round(mem_total / (1024.0 ** 2), 1) if mem_seen else ""
         per_pid_mem_mb = {p: round(b / (1024.0 ** 2), 1) for p, b in per_pid_mem.items()}
         return busy_out, per_pid, mem_out, per_pid_mem_mb

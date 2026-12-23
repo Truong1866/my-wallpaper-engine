@@ -89,8 +89,34 @@ def validate_run(raw_path, frames_path=None, summary_path=None):
     if not run_rows:
         errors.append("Incomplete benchmark: 0 'run' rows found.")
 
-    # Check VECS attribution status on run rows.
+    # Check VECS attribution, Shell RCS attribution, and xe VCS burst artifacts on run rows.
     if run_rows:
+        sys_rcs = [gwe_frames.parse_float(r.get("gpu_rcs_pct")) for r in run_rows]
+        shell_rcs = [gwe_frames.parse_float(r.get("gpu_shell_rcs_pct")) for r in run_rows]
+        sys_rcs_valid = [v for v in sys_rcs if v is not None]
+        shell_rcs_valid = [v for v in shell_rcs if v is not None]
+        if sys_rcs_valid and shell_rcs_valid:
+            if (sum(sys_rcs_valid) / len(sys_rcs_valid)) > 1.0 and max(shell_rcs_valid) == 0.0:
+                warnings.append(
+                    "gpu_shell_rcs_pct is 0.0 across all run rows while system-wide gpu_rcs_pct > 1.0% "
+                    "(likely systemd-logind DRM client attribution steal)."
+                )
+
+        # Flag potential Intel xe drm-cycles-vcs burst dumps (100% spike adjacent to 0.0%).
+        vcs_vals = [gwe_frames.parse_float(r.get("gpu_vcs_pct")) for r in run_rows]
+        burst_count = 0
+        for i, v in enumerate(vcs_vals):
+            if v is not None and v >= 99.9:
+                prev_zero = (i > 0 and vcs_vals[i - 1] == 0.0)
+                next_zero = (i + 1 < len(vcs_vals) and vcs_vals[i + 1] == 0.0)
+                if prev_zero or next_zero:
+                    burst_count += 1
+        if burst_count:
+            warnings.append(
+                f"Detected {burst_count} vcs >=99.9% spike(s) adjacent to 0.0% rows "
+                "(likely Intel xe KMD delayed drm-cycles-vcs accumulation burst)."
+            )
+
         sys_vecs = [gwe_frames.parse_float(r.get("gpu_vecs_pct")) for r in run_rows]
         sys_vecs_nz = [v for v in sys_vecs if v is not None and v > 0.5]
         if sys_vecs_nz:

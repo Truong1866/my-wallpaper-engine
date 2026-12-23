@@ -138,6 +138,44 @@ class TestGpuSampler(unittest.TestCase):
         self.assertEqual(mem, 10.0)
         self.assertEqual(per_mem["300"], 10.0)
 
+    def test_systemd_logind_does_not_steal_gnome_shell_drm_client(self):
+        """gnome-shell must win ownership over lower-PID systemd-logind sharing the same DRM client ID."""
+        shared_info = {
+            "drm-pdev": "0000:00:02.0",
+            "drm-client-id": "7",
+            "drm-cycles-rcs": "500",
+            "drm-total-cycles-rcs": "10000",
+            "drm-resident-system": "256 MiB",
+        }
+        deduped = gwe_bench.deduplicate_drm_clients([
+            ("450", "systemd-logind", shared_info),
+            ("1500", "gnome-shell", shared_info),
+        ])
+        self.assertEqual(len(deduped), 1)
+        owner_pid, _ = deduped[("0000:00:02.0", "7")]
+        self.assertEqual(owner_pid, "1500")
+
+    def test_new_client_marks_system_engine_incomplete_not_zero(self):
+        """On a tick where a new renderer client appears, system-wide engine is '' rather than 0.0."""
+        clock = FakeClock()
+        snapshots = [
+            {
+                ("0000:00:02.0", "1"): ("100", {"drm-cycles-vecs": "0", "drm-total-cycles-vecs": "1000"}),
+            },
+            {
+                ("0000:00:02.0", "1"): ("100", {"drm-cycles-vecs": "0", "drm-total-cycles-vecs": "2000"}),
+                ("0000:00:02.0", "2"): ("200", {"drm-cycles-vecs": "500", "drm-total-cycles-vecs": "2000"}),
+            },
+        ]
+        idx = [0]
+        gpu = gwe_bench.Gpu(clients_fn=lambda: snapshots[idx[0]], clock_ns_fn=clock.ns)
+        gpu.sample()
+        idx[0] = 1
+        clock.advance_s(1.0)
+        busy, per_pid, _, _ = gpu.sample()
+        self.assertEqual(busy["vecs"], "")
+        self.assertEqual(gwe_bench.aggregate_proc_engine(per_pid, ["200"], "vecs"), "")
+
 
 class TestPowerSampler(unittest.TestCase):
     def test_power_wrap_and_missing_read(self):
