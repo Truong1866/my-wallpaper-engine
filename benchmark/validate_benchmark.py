@@ -73,7 +73,7 @@ def validate_run(raw_path, frames_path=None, summary_path=None):
         prev_mono = mono
         prev_phase = phase
 
-        # Check GPU percentage bounds (flag >100% or negative).
+        # Check GPU percentage bounds (flag negative as error, >100% as warning).
         for col in ("gpu_rcs_pct", "gpu_vcs_pct", "gpu_vecs_pct",
                     "gpu_shell_rcs_pct", "gpu_renderer_rcs_pct", "gpu_renderer_vcs_pct",
                     "gpu_renderer_vecs_pct"):
@@ -81,8 +81,11 @@ def validate_run(raw_path, frames_path=None, summary_path=None):
                 val = gwe_frames.parse_float(row[col])
                 if val is None or val < 0:
                     errors.append(f"Row {idx}: invalid negative/non-numeric {col}={row[col]}")
-                elif val > 100.0 and col.startswith("gpu_shell_") or (val is not None and val > 100.0 and col.startswith("gpu_renderer_")):
-                    warnings.append(f"Row {idx}: per-process {col}={val}% > 100%")
+                elif val > 100.0:
+                    warnings.append(
+                        f"Row {idx}: {col}={val}% > 100% "
+                        "(multi-client sum or Intel xe delayed counter burst)"
+                    )
 
     if not baseline_rows:
         warnings.append("No 'baseline' rows found (idle baseline missing).")
@@ -175,6 +178,11 @@ def validate_run(raw_path, frames_path=None, summary_path=None):
                     errors.append(f"Summary entry {key} cannot be reproduced from raw/frames CSV")
                     continue
                 exp = repro_map[key]
+                if sr.get("resolution", "") != exp.get("resolution", ""):
+                    warnings.append(
+                        f"Summary metadata mismatch for {key}.resolution: "
+                        f"file='{sr.get('resolution', '')}' vs expected='{exp.get('resolution', '')}'"
+                    )
                 for stat_col in ("samples", "mean", "median", "p95", "min", "max"):
                     if str(sr[stat_col]) != str(exp[stat_col]):
                         errors.append(

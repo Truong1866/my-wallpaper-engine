@@ -176,6 +176,40 @@ class TestGpuSampler(unittest.TestCase):
         self.assertEqual(busy["vecs"], "")
         self.assertEqual(gwe_bench.aggregate_proc_engine(per_pid, ["200"], "vecs"), "")
 
+    def test_vcs_over_100_not_silently_clamped_and_multi_client_sum(self):
+        """Delayed xe burst (>100%) and multi-client concurrent sum (>100%) are preserved unclamped."""
+        clock = FakeClock()
+        snapshots = [
+            {
+                ("0000:00:02.0", "1"): ("100", {
+                    "drm-cycles-vcs": "1000", "drm-total-cycles-vcs": "10000", "drm-engine-capacity-vcs": "2",
+                }),
+                ("0000:00:02.0", "2"): ("200", {
+                    "drm-cycles-vcs": "1000", "drm-total-cycles-vcs": "10000", "drm-engine-capacity-vcs": "2",
+                }),
+            },
+            {
+                # Client 1: normal 30% (6000 / 10000 / 2 * 100)
+                ("0000:00:02.0", "1"): ("100", {
+                    "drm-cycles-vcs": "7000", "drm-total-cycles-vcs": "20000", "drm-engine-capacity-vcs": "2",
+                }),
+                # Client 2: delayed xe burst 120% (24000 / 10000 / 2 * 100)
+                ("0000:00:02.0", "2"): ("200", {
+                    "drm-cycles-vcs": "25000", "drm-total-cycles-vcs": "20000", "drm-engine-capacity-vcs": "2",
+                }),
+            },
+        ]
+        idx = [0]
+        gpu = gwe_bench.Gpu(clients_fn=lambda: snapshots[idx[0]], clock_ns_fn=clock.ns)
+        gpu.sample()
+        idx[0] = 1
+        clock.advance_s(1.0)
+        busy, per_pid, _, _ = gpu.sample()
+        self.assertEqual(per_pid["100"]["vcs"], 30.0)
+        self.assertEqual(per_pid["200"]["vcs"], 120.0)
+        self.assertEqual(busy["vcs"], 150.0)
+        self.assertEqual(gpu.last_over_100, [("200", "vcs", 120.0)])
+
 
 class TestPowerSampler(unittest.TestCase):
     def test_power_wrap_and_missing_read(self):
@@ -251,6 +285,26 @@ class TestStatsAndFrames(unittest.TestCase):
         self.assertEqual(rows[0]["delivered_fps"], 0.0)
         self.assertEqual(rows[0]["presented_fps"], 0.0)
         self.assertEqual(rows[0]["present_latency_ms"], "")
+
+    def test_all_run_resolution_metadata_mixed_and_single(self):
+        """ALL_RUN uses 'MIXED' for multi-resolution runs and exact resolution for single-resolution."""
+        mixed_rows = [
+            {"phase": "run", "video": "1.mp4", "resolution": "3840x2160", "pkg_w": 8.0},
+            {"phase": "run", "video": "2.mp4", "resolution": "1920x1080", "pkg_w": 5.0},
+        ]
+        mixed_summary = gwe_frames.generate_summary_rows("native", mixed_rows, [], ["pkg_w"], [])
+        by_group = {r["group"]: r for r in mixed_summary}
+        self.assertEqual(by_group["ALL_RUN"]["resolution"], "MIXED")
+        self.assertEqual(by_group["1.mp4"]["resolution"], "3840x2160")
+        self.assertEqual(by_group["2.mp4"]["resolution"], "1920x1080")
+
+        single_rows = [
+            {"phase": "run", "video": "1.mp4", "resolution": "3840x2160", "pkg_w": 8.0},
+            {"phase": "run", "video": "3.mp4", "resolution": "3840x2160", "pkg_w": 7.5},
+        ]
+        single_summary = gwe_frames.generate_summary_rows("native", single_rows, [], ["pkg_w"], [])
+        by_group_single = {r["group"]: r for r in single_summary}
+        self.assertEqual(by_group_single["ALL_RUN"]["resolution"], "3840x2160")
 
 
 class TestValidatorAndSummaryReproducibility(unittest.TestCase):

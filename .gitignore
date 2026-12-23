@@ -10,5 +10,7 @@ gnome-wallpaper-engine@gjs.com.zip
 # CMake build directories
 build/
 build-*/
+
+# Python bytecode
 __pycache__/
 *.py[cod]

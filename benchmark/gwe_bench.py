@@ -188,7 +188,7 @@ class Gpu:
         mem_seen = False
         per_pid_mem = {}
         cur = {}
-        self.last_clamped = []
+        self.last_over_100 = []
 
         for key, (pid, info) in clients.items():
             for k, v in info.items():
@@ -251,14 +251,16 @@ class Gpu:
                 if span <= 0:
                     continue
 
+                # Preserve unclamped ratio: do not silently clamp >100% (e.g. xe delayed burst dumps).
                 raw_pct = (delta_val / span) / cap * 100.0
-                if raw_pct > 105.0:
-                    self.last_clamped.append((pid, name, round(raw_pct, 2)))
-                pct_val = min(max(raw_pct, 0.0), 100.0)
+                if raw_pct < 0.0:
+                    continue
+                if raw_pct > 100.0:
+                    self.last_over_100.append((pid, name, round(raw_pct, 2)))
                 if name in ENGINES:
-                    busy[name] = busy.get(name, 0.0) + pct_val
+                    busy[name] = busy.get(name, 0.0) + raw_pct
                     per_pid.setdefault(pid, {})
-                    per_pid[pid][name] = per_pid[pid].get(name, 0.0) + pct_val
+                    per_pid[pid][name] = per_pid[pid].get(name, 0.0) + raw_pct
 
         self.prev = cur
         self.t = now

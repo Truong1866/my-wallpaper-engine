@@ -292,7 +292,13 @@ def generate_summary_rows(mode, rows, frames, row_metrics, frame_metrics, resolu
     for group_name, rs, frs in groups:
         res = resolutions.get(group_name, "")
         if not res and rs:
-            res = rs[0].get("resolution", "")
+            unique_res = sorted({r.get("resolution", "") for r in rs if r.get("resolution", "")})
+            if len(unique_res) == 1:
+                res = unique_res[0]
+            elif len(unique_res) > 1:
+                res = "MIXED"
+            else:
+                res = ""
         for col in row_metrics:
             st = compute_stats([r.get(col, "") for r in rs], digits=2)
             if st:
