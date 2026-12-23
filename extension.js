@@ -7,6 +7,7 @@ import { Indicator } from "./indicator.js";
 import { Wallpaper as LegacyWallpaper } from "./modules/wallpaper.js";
 import { Wallpaper as Gnome50Wallpaper } from "./modules/wallpaper50.js";
 import { AutoPause } from "./modules/autoPause.js";
+import { AutoSwitch } from "./modules/autoSwitch.js";
 import { WindowFilter } from "./modules/windowFilter.js";
 
 import { debug } from "./modules/utils.js";
@@ -45,6 +46,8 @@ export default class WallpaperExtension extends Extension {
             ? Gnome50Wallpaper
             : LegacyWallpaper;
         this._wallpaper = new WallpaperRenderer(this, this._windowFilter);
+        this._autoSwitch = new AutoSwitch(this._settings, this._wallpaper);
+        this._autoSwitch.start();
         
         this._indicatorSignalId = this._settings.connect(
             "changed::show-indicator",
@@ -114,6 +117,11 @@ export default class WallpaperExtension extends Extension {
         if (this._autoPause) {
             this._autoPause.stop();
             this._autoPause = null;
+        }
+
+        if (this._autoSwitch) {
+            this._autoSwitch.destroy();
+            this._autoSwitch = null;
         }
 
         this._settings = null;

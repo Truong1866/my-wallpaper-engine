@@ -178,11 +178,17 @@ if(MUTTER_GNOME_FOUND)
             -Wall
             -Wextra
     )
+    pkg_get_variable(MUTTER_BASE_LIBDIR libmutter-51 libdir)
+    if(NOT MUTTER_BASE_LIBDIR)
+        set(MUTTER_BASE_LIBDIR "/usr/lib")
+    endif()
+    set(MUTTER_PRIVATE_LIBDIR "${MUTTER_BASE_LIBDIR}/mutter-51")
+
     set_target_properties(gwe-renderer-gnome PROPERTIES
-        BUILD_RPATH "/usr/lib/mutter-51"
-        INSTALL_RPATH "/usr/lib/mutter-51"
+        BUILD_RPATH "${MUTTER_PRIVATE_LIBDIR}"
+        INSTALL_RPATH "${MUTTER_PRIVATE_LIBDIR}"
     )
-    message(STATUS "Mutter 51 found: building gwe-renderer-gnome adapter")
+    message(STATUS "Mutter 51 found (${MUTTER_PRIVATE_LIBDIR}): building gwe-renderer-gnome adapter")
 
     find_program(G_IR_SCANNER g-ir-scanner)
     find_program(G_IR_COMPILER g-ir-compiler)
@@ -201,7 +207,7 @@ if(MUTTER_GNOME_FOUND)
         add_custom_command(
             OUTPUT "${GWE_GIR}"
             COMMAND ${CMAKE_COMMAND} -E env
-                "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}:/usr/lib/mutter-51"
+                "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}:${MUTTER_PRIVATE_LIBDIR}"
                 ${G_IR_SCANNER}
                 --no-libtool
                 --quiet
@@ -213,10 +219,10 @@ if(MUTTER_GNOME_FOUND)
                 --include=Gio-2.0
                 --include=Cogl-51
                 --include=Clutter-51
-                --add-include-path=/usr/lib/mutter-51
+                --add-include-path=${MUTTER_PRIVATE_LIBDIR}
                 --library=gwe-renderer-gnome
                 --library-path=${CMAKE_CURRENT_BINARY_DIR}
-                --library-path=/usr/lib/mutter-51
+                --library-path=${MUTTER_PRIVATE_LIBDIR}
                 --pkg=gobject-2.0
                 --pkg=gio-2.0
                 --pkg=mutter-cogl-51
@@ -239,7 +245,7 @@ if(MUTTER_GNOME_FOUND)
         add_custom_command(
             OUTPUT "${GWE_TYPELIB}"
             COMMAND ${G_IR_COMPILER}
-                --includedir=/usr/lib/mutter-51
+                --includedir=${MUTTER_PRIVATE_LIBDIR}
                 --output=${GWE_TYPELIB}
                 ${GWE_GIR}
             DEPENDS "${GWE_GIR}"
@@ -310,8 +316,8 @@ if(BUILD_TESTING)
         add_test(
             NAME gjs_typelib_load
             COMMAND ${CMAKE_COMMAND} -E env
-                "GI_TYPELIB_PATH=${CMAKE_CURRENT_BINARY_DIR}:/usr/lib/mutter-51"
-                "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}:/usr/lib/mutter-51"
+                "GI_TYPELIB_PATH=${CMAKE_CURRENT_BINARY_DIR}:${MUTTER_PRIVATE_LIBDIR}"
+                "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}:${MUTTER_PRIVATE_LIBDIR}"
                 ${GJS_BIN} -c
                 "imports.gi.versions.GweRenderer='0.1'; const G=imports.gi.GweRenderer; if (!G.DmaBufContent.prototype.update_dmabuf) throw new Error('missing update_dmabuf');"
         )

@@ -147,10 +147,64 @@ void test_missing_or_corrupted_video_advances() {
     ctrl.set_videos({"missing.mp4", "ok.mp4"});
     assert(ctrl.start());
     assert(*ctrl.current_video() == "missing.mp4");
+    assert(!ctrl.window_armed());
 
-    const PlaylistAction action = ctrl.on_error();
+    const PlaylistAction action = ctrl.on_startup_error();
     assert(action == PlaylistAction::Advance);
     assert(*ctrl.current_video() == "ok.mp4");
+    assert(ctrl.consecutive_start_failures() == 1);
+    assert(!ctrl.window_armed());
+
+    ctrl.on_video_started();
+    assert(ctrl.consecutive_start_failures() == 0);
+    assert(ctrl.window_armed());
+}
+
+void test_startup_delay_does_not_consume_interval() {
+    FakeClock clock;
+    PlaylistController ctrl([&]() { return clock.now_ms; });
+    PlaylistConfig cfg;
+    cfg.interval_seconds = 60;
+    cfg.loop_playlist = true;
+    ctrl.set_config(cfg);
+    ctrl.set_videos({"a.mp4", "b.mp4"});
+
+    assert(ctrl.start());
+    assert(!ctrl.window_armed());
+
+    // 5 seconds spent initializing decoder before ItemStarted.
+    clock.now_ms = 5 * 1000;
+    ctrl.tick();
+    assert(!ctrl.pending_switch());
+
+    ctrl.on_video_started();
+    assert(ctrl.window_armed());
+
+    // 59 seconds after ItemStarted (t=64s): still not expired!
+    clock.now_ms = 64 * 1000;
+    ctrl.tick();
+    assert(!ctrl.pending_switch());
+
+    // 60 seconds after ItemStarted (t=65s): now expired.
+    clock.now_ms = 65 * 1000;
+    ctrl.tick();
+    assert(ctrl.pending_switch());
+    assert(ctrl.on_eos() == PlaylistAction::Advance);
+    assert(!ctrl.window_armed());
+}
+
+void test_all_items_failing_startup_halts_playlist() {
+    FakeClock clock;
+    PlaylistController ctrl([&]() { return clock.now_ms; });
+    PlaylistConfig cfg;
+    cfg.interval_seconds = 60;
+    cfg.loop_playlist = true;
+    ctrl.set_config(cfg);
+    ctrl.set_videos({"bad1.mp4", "bad2.mp4"});
+    assert(ctrl.start());
+
+    assert(ctrl.on_startup_error() == PlaylistAction::Advance);
+    assert(ctrl.on_startup_error() == PlaylistAction::None);
 }
 
 void test_non_looping_playlist_ends() {
@@ -204,6 +258,8 @@ int main() {
     test_empty_playlist();
     test_one_item_playlist();
     test_missing_or_corrupted_video_advances();
+    test_startup_delay_does_not_consume_interval();
+    test_all_items_failing_startup_halts_playlist();
     test_non_looping_playlist_ends();
     test_shuffle_avoids_immediate_repetition();
     std::cout << "playlist_unit_test: all tests passed\n";

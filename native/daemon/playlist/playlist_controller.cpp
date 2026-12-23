@@ -19,7 +19,9 @@ void PlaylistController::set_videos(std::vector<std::string> videos) {
     current_index_ = 0;
     pending_switch_ = false;
     window_armed_ = false;
+    item_running_ = false;
     started_ = false;
+    consecutive_start_failures_ = 0;
     shuffle_prev_valid_ = false;
 }
 
@@ -41,20 +43,24 @@ bool PlaylistController::start() {
         current_index_ = 0;
     }
     started_ = true;
+    item_running_ = false;
     pending_switch_ = false;
     window_armed_ = false;
-    arm_window_if_needed();
+    consecutive_start_failures_ = 0;
     return true;
 }
 
 void PlaylistController::stop() {
     started_ = false;
+    item_running_ = false;
     pending_switch_ = false;
     window_armed_ = false;
 }
 
 void PlaylistController::on_video_started() {
     if (!started_) return;
+    item_running_ = true;
+    consecutive_start_failures_ = 0;
     arm_window_if_needed();
 }
 
@@ -68,7 +74,6 @@ void PlaylistController::tick() {
 PlaylistAction PlaylistController::on_eos() {
     if (!started_ || !has_video()) return PlaylistAction::None;
 
-    // A zero interval means switch on every EOS.
     if (config_.interval_seconds == 0) {
         pending_switch_ = true;
     } else {
@@ -79,31 +84,54 @@ PlaylistAction PlaylistController::on_eos() {
         const bool advanced = advance_index();
         pending_switch_ = false;
         window_armed_ = false;
+        item_running_ = false;
         if (!advanced) {
-            // No next item (e.g. non-looping playlist at end).
             started_ = false;
             return PlaylistAction::None;
         }
-        arm_window_if_needed();
+        // Do NOT arm the timer here; wait until on_video_started() for the new item.
         return PlaylistAction::Advance;
     }
 
-    // Interval not reached: repeat the same video.
     return PlaylistAction::RepeatCurrent;
+}
+
+PlaylistAction PlaylistController::on_startup_error() {
+    if (!started_ || !has_video()) return PlaylistAction::None;
+
+    ++consecutive_start_failures_;
+    pending_switch_ = false;
+    window_armed_ = false;
+    item_running_ = false;
+
+    if (consecutive_start_failures_ >= videos_.size()) {
+        started_ = false;
+        return PlaylistAction::None;
+    }
+
+    const bool advanced = advance_index();
+    if (!advanced) {
+        started_ = false;
+        return PlaylistAction::None;
+    }
+    return PlaylistAction::Advance;
 }
 
 PlaylistAction PlaylistController::on_error() {
     if (!started_ || !has_video()) return PlaylistAction::None;
 
-    // Skip broken item; keep playlist moving.
+    if (!item_running_) {
+        return on_startup_error();
+    }
+
     const bool advanced = advance_index();
     pending_switch_ = false;
     window_armed_ = false;
+    item_running_ = false;
     if (!advanced) {
         started_ = false;
         return PlaylistAction::None;
     }
-    arm_window_if_needed();
     return PlaylistAction::Advance;
 }
 
@@ -146,7 +174,6 @@ bool PlaylistController::advance_index() {
 
 std::size_t PlaylistController::pick_next_shuffle_index() {
     if (videos_.size() <= 1) return 0;
-    // Avoid immediate repetition when possible.
     if (videos_.size() == 2) {
         if (shuffle_prev_valid_ && shuffle_prev_index_ < videos_.size()) {
             return 1 - shuffle_prev_index_;
@@ -162,7 +189,6 @@ std::size_t PlaylistController::pick_next_shuffle_index() {
             return candidate;
         }
     }
-    // Fallback (should be rare): pick the next index.
     return (current_index_ + 1) % videos_.size();
 }
 

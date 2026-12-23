@@ -14,14 +14,26 @@
             <default>true</default>
             <summary>Pause when a fullscreen application is active</summary>
         </key>
-
         <key name="pause-on-battery" type="b">
             <default>false</default>
             <summary>Pause when running on battery</summary>
         </key>
         <key name="current-wallpaper" type="s">
             <default>''</default>
-            <summary>Der Pfad zum aktuellen Hintergrund</summary>
+            <summary>Filename of the current live wallpaper</summary>
+        </key>
+        <key name="auto-switch-enabled" type="b">
+            <default>false</default>
+            <summary>Automatically switch live wallpaper on a timer</summary>
+        </key>
+        <key name="switch-interval-seconds" type="i">
+            <range min="10" max="86400"/>
+            <default>60</default>
+            <summary>Interval in seconds between automatic wallpaper switches</summary>
+        </key>
+        <key name="shuffle-playlist" type="b">
+            <default>false</default>
+            <summary>Pick a random next wallpaper without immediate repetition</summary>
         </key>
     </schema>
 </schemalist>

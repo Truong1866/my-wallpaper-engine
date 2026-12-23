@@ -115,12 +115,37 @@ void test_bad_message_rejection() {
     assert(!eof);
 }
 
+void test_unexpected_fd_on_control_message_is_rejected_and_closed() {
+    int sp[2] = { -1, -1 };
+    assert(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) == 0);
+    gwe::UniqueFd s0(sp[0]);
+    gwe::UniqueFd s1(sp[1]);
+
+    const std::size_t fds_before = count_open_fds();
+    {
+        gwe::UniqueFd dummy(::open("/dev/null", O_RDONLY | O_CLOEXEC));
+        assert(dummy);
+        const int raw_fd = dummy.get();
+        std::string err;
+        assert(gwe::ipc::send_message(s0.get(), gwe::ipc::MsgType::Start, nullptr, 0, &raw_fd, 1, err));
+
+        gwe::ipc::MsgHeader hdr;
+        std::vector<uint8_t> payload;
+        std::vector<gwe::UniqueFd> rx_fds;
+        bool eof = false;
+        assert(!gwe::ipc::recv_message(s1.get(), hdr, payload, rx_fds, eof, err));
+        assert(rx_fds.empty());
+    }
+    assert(count_open_fds() == fds_before);
+}
+
 }  // namespace
 
 int main() {
     test_header_validation();
     test_scm_rights_roundtrip_and_fd_cleanup();
     test_bad_message_rejection();
+    test_unexpected_fd_on_control_message_is_rejected_and_closed();
     std::cout << "ipc_unit_test: all tests passed\n";
     return 0;
 }

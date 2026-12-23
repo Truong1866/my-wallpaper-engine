@@ -92,6 +92,7 @@ int main(int argc, char** argv) {
         assert(hdr.type == static_cast<uint16_t>(gwe::ipc::MsgType::Ack));
 
         // Receive first real DMA-BUF frame over SCM_RIGHTS.
+        uint32_t first_session_id = 0;
         bool got_frame = false;
         while (!got_frame) {
             assert(gwe::ipc::recv_message(s.get(), hdr, payload, rx_fds, eof, err));
@@ -101,8 +102,10 @@ int main(int argc, char** argv) {
                 gwe::ipc::FrameReadyPayload fp{};
                 std::memcpy(&fp, payload.data(), sizeof(fp));
                 assert(fp.width > 0 && fp.height > 0);
+                assert(fp.session_id == 1);
                 assert(fp.drm_fourcc == 0x34324258u);  // XB24
                 assert(fp.drm_modifier == 0x0100000000000002ull);
+                first_session_id = fp.session_id;
 
                 struct stat fst{};
                 assert(::fstat(rx_fds[0].get(), &fst) == 0);
@@ -117,9 +120,9 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        assert(first_session_id == 1);
 
         assert(gwe::ipc::send_empty(s.get(), gwe::ipc::MsgType::Stop, err));
-        // Drain any in-flight FrameReady until Ack arrives.
         while (true) {
             assert(gwe::ipc::recv_message(s.get(), hdr, payload, rx_fds, eof, err));
             if (hdr.type == static_cast<uint16_t>(gwe::ipc::MsgType::Ack)) {
@@ -128,7 +131,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 3. Reconnect after abrupt disconnect and verify daemon is healthy.
+    // 3. Reconnect after abrupt disconnect, verify daemon is healthy, and test Shutdown command.
     {
         gwe::UniqueFd s(connect_unix(sock_path));
         assert(s);
@@ -138,10 +141,13 @@ int main(int argc, char** argv) {
         gwe::ipc::StateReplyPayload st{};
         std::memcpy(&st, payload.data(), sizeof(st));
         assert(st.state == static_cast<uint32_t>(gwe::ipc::PlaybackState::Stopped));
+
+        assert(gwe::ipc::send_empty(s.get(), gwe::ipc::MsgType::Shutdown, err));
+        assert(gwe::ipc::recv_message(s.get(), hdr, payload, rx_fds, eof, err));
+        assert(hdr.type == static_cast<uint16_t>(gwe::ipc::MsgType::Ack));
     }
 
-    // 4. Graceful shutdown via SIGTERM and verify socket unlinked.
-    ::kill(pid, SIGTERM);
+    // 4. Verify daemon exits cleanly on Shutdown command and unlinks socket.
     int status = 0;
     ::waitpid(pid, &status, 0);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

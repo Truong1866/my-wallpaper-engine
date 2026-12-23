@@ -34,14 +34,16 @@ public:
     const std::vector<std::string>& videos() const noexcept { return videos_; }
     std::size_t current_index() const noexcept { return current_index_; }
     bool pending_switch() const noexcept { return pending_switch_; }
+    bool window_armed() const noexcept { return window_armed_; }
+    std::size_t consecutive_start_failures() const noexcept { return consecutive_start_failures_; }
     bool has_video() const noexcept;
     const std::string* current_video() const noexcept;
 
-    // Starts/arms a new switch window when needed. Returns false when no video is available.
+    // Marks playlist active without arming the switch timer; the timer starts at on_video_started().
     bool start();
     void stop();
 
-    // Called when the active video actually starts playing.
+    // ItemStarted event: resets startup failure counter and arms the switch interval timer.
     void on_video_started();
 
     // Timer check. Marks pending switch when interval elapsed, but never interrupts playback.
@@ -50,8 +52,10 @@ public:
     // Called on natural EOS. Returns the action to take.
     PlaylistAction on_eos();
 
-    // Called when playback fails for the current item (missing/corrupted). Advances to next item
-    // when possible and keeps state consistent.
+    // Called when startup fails before ItemStarted (missing/corrupted). Halts after all items fail.
+    PlaylistAction on_startup_error();
+
+    // Called when an already-started item fails mid-playback. Advances without tripping startup cap.
     PlaylistAction on_error();
 
 private:
@@ -65,12 +69,14 @@ private:
     std::vector<std::string> videos_;
     std::size_t current_index_ = 0;
     bool started_ = false;
+    bool item_running_ = false;
     bool window_armed_ = false;
     bool pending_switch_ = false;
     int64_t window_deadline_ms_ = 0;
+    std::size_t consecutive_start_failures_ = 0;
     std::size_t shuffle_prev_index_ = 0;
     bool shuffle_prev_valid_ = false;
     std::mt19937 rng_{0x47574531u};
 };
- 
+
 }  // namespace gwe::daemon

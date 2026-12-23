@@ -1,24 +1,23 @@
 #include "gstreamer_player.hpp"
 #include "ipc_protocol.hpp"
-#include "playlist_controller.hpp"
 
 #include <gst/gst.h>
 
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
-#include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -29,9 +28,22 @@ void handle_signal(int /*sig*/) {
     g_shutdown.store(true);
 }
 
-int64_t monotonic_ms() {
-    using namespace std::chrono;
-    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+std::string default_socket_path() {
+    if (const char* xdg = std::getenv("XDG_RUNTIME_DIR"); xdg != nullptr && xdg[0] != '\0') {
+        return std::string(xdg) + "/gwe-daemon.sock";
+    }
+    return "/tmp/gwe-daemon-" + std::to_string(::getuid()) + ".sock";
+}
+
+bool is_socket_active(const std::string& path) {
+    const int probe = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (probe < 0) return false;
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
+    const bool alive = (::connect(probe, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+    ::close(probe);
+    return alive;
 }
 
 int create_listen_socket(const std::string& path, std::string& error) {
@@ -39,7 +51,19 @@ int create_listen_socket(const std::string& path, std::string& error) {
         error = "socket path too long";
         return -1;
     }
-    ::unlink(path.c_str());
+
+    struct stat st{};
+    if (::lstat(path.c_str(), &st) == 0) {
+        if (!S_ISSOCK(st.st_mode)) {
+            error = "refusing to unlink non-socket file at " + path;
+            return -1;
+        }
+        if (is_socket_active(path)) {
+            error = "another gwe-daemon is already listening on " + path;
+            return -1;
+        }
+        ::unlink(path.c_str());
+    }
 
     const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
@@ -56,6 +80,7 @@ int create_listen_socket(const std::string& path, std::string& error) {
         ::close(fd);
         return -1;
     }
+    ::chmod(path.c_str(), 0600);
     if (::listen(fd, 4) != 0) {
         error = std::string("listen() failed: ") + std::strerror(errno);
         ::close(fd);
@@ -67,19 +92,23 @@ int create_listen_socket(const std::string& path, std::string& error) {
 
 class ClientSession {
 public:
-    explicit ClientSession(int client_fd)
-        : client_fd_(client_fd),
-          playlist_(monotonic_ms) {}
+    explicit ClientSession(int client_fd) : client_fd_(client_fd) {}
 
     void run() {
         player_.set_callbacks({
             .on_frame_ready = [this](const gwe::DmaBufFrame& frame, uint64_t frame_id) {
                 {
-                    std::lock_guard lock(state_mu_);
-                    consecutive_start_failures_ = 0;
+                    std::lock_guard lock(inflight_mu_);
+                    if (inflight_frames_.size() >= kMaxInFlightFrames) {
+                        // Drop newest frame when consumer has not released earlier slots.
+                        return;
+                    }
+                    inflight_frames_.insert(frame_id);
                 }
+
                 gwe::ipc::FrameReadyPayload pl{};
                 pl.frame_id = frame_id;
+                pl.session_id = session_id_.load();
                 pl.width = frame.width;
                 pl.height = frame.height;
                 pl.drm_fourcc = frame.drm_fourcc;
@@ -94,20 +123,31 @@ public:
                 }
                 std::lock_guard lock(send_mu_);
                 std::string err;
-                gwe::ipc::send_message(
-                    client_fd_.get(),
-                    gwe::ipc::MsgType::FrameReady,
-                    &pl,
-                    sizeof(pl),
-                    fds,
-                    n_fds,
-                    err);
+                if (!gwe::ipc::send_message(
+                        client_fd_.get(),
+                        gwe::ipc::MsgType::FrameReady,
+                        &pl,
+                        sizeof(pl),
+                        fds,
+                        n_fds,
+                        err)) {
+                    std::lock_guard ilock(inflight_mu_);
+                    inflight_frames_.erase(frame_id);
+                }
             },
-            .on_eos = [this]() { handle_player_eos(); },
-            .on_error = [this](const std::string& msg) { handle_player_error(msg); },
+            .on_eos = [this]() {
+                std::lock_guard lock(send_mu_);
+                std::string err;
+                gwe::ipc::send_empty(client_fd_.get(), gwe::ipc::MsgType::Eos, err);
+            },
+            .on_error = [this](const std::string& msg) {
+                std::lock_guard lock(send_mu_);
+                std::string err;
+                gwe::ipc::send_string(client_fd_.get(), gwe::ipc::MsgType::Error, msg, err);
+            },
         });
 
-        while (!g_shutdown.load()) {
+        while (!g_shutdown.load() && !session_done_) {
             pollfd pfd{};
             pfd.fd = client_fd_.get();
             pfd.events = POLLIN;
@@ -116,10 +156,6 @@ public:
                 if (errno == EINTR) continue;
                 break;
             }
-
-            tick_playlist();
-            drain_pending_actions();
-
             if (prc == 0) continue;
 
             gwe::ipc::MsgHeader hdr;
@@ -138,299 +174,71 @@ public:
             }
 
             handle_command(static_cast<gwe::ipc::MsgType>(hdr.type), payload);
-            drain_pending_actions();
         }
 
         player_.stop();
+        ::shutdown(client_fd_.get(), SHUT_RDWR);
     }
 
 private:
-    struct PendingAction {
-        bool start_video = false;
-        std::string video_path;
-        bool send_eos = false;
-        bool send_error = false;
-        std::string error_message;
-    };
-
-    void handle_player_eos() {
-        std::lock_guard lock(state_mu_);
-        if (!playlist_active_) {
-            pending_.send_eos = true;
-            return;
-        }
-        const auto action = playlist_.on_eos();
-        if (action == gwe::daemon::PlaylistAction::RepeatCurrent ||
-            action == gwe::daemon::PlaylistAction::Advance) {
-            const std::string* next = playlist_.current_video();
-            if (next) {
-                pending_.start_video = true;
-                pending_.video_path = *next;
-                return;
-            }
-        }
-        pending_.send_eos = true;
-    }
-
-    void handle_player_error(const std::string& msg) {
-        std::lock_guard lock(state_mu_);
-        if (!playlist_active_) {
-            pending_.send_error = true;
-            pending_.error_message = msg;
-            return;
-        }
-        // Report error but keep playlist consistent by advancing.
-        {
-            std::lock_guard send_lock(send_mu_);
-            std::string err;
-            gwe::ipc::send_string(client_fd_.get(), gwe::ipc::MsgType::Error, msg, err);
-        }
-        ++consecutive_start_failures_;
-        const std::size_t max_failures = std::max<std::size_t>(1, playlist_.videos().size());
-        if (consecutive_start_failures_ > max_failures) {
-            playlist_.stop();
-            playlist_active_ = false;
-            pending_.send_error = true;
-            pending_.error_message = "all playlist items failed to play";
-            return;
-        }
-        const auto action = playlist_.on_error();
-        if (action == gwe::daemon::PlaylistAction::Advance) {
-            const std::string* next = playlist_.current_video();
-            if (next) {
-                pending_.start_video = true;
-                pending_.video_path = *next;
-                return;
-            }
-        }
-        playlist_.stop();
-        playlist_active_ = false;
-        pending_.send_eos = true;  // playlist exhausted after error
-    }
-
-    void tick_playlist() {
-        std::lock_guard lock(state_mu_);
-        if (playlist_active_) {
-            playlist_.tick();
-        }
-    }
-
-    void drain_pending_actions() {
-        PendingAction action;
-        {
-            std::lock_guard lock(state_mu_);
-            action = pending_;
-            pending_ = PendingAction{};
-        }
-
-        if (action.start_video && !action.video_path.empty()) {
-            // Stop current worker (safe: called from session thread, not player thread).
-            player_.stop();
-            std::string err;
-            if (!player_.start(action.video_path, err)) {
-                // Treat start failure as playback error for the item.
-                handle_start_failure(action.video_path, err);
-                return;
-            }
-            std::lock_guard lock(state_mu_);
-            if (playlist_active_) {
-                playlist_.on_video_started();
-            }
-        }
-
-        if (action.send_error) {
-            std::lock_guard send_lock(send_mu_);
-            std::string err;
-            gwe::ipc::send_string(client_fd_.get(), gwe::ipc::MsgType::Error, action.error_message, err);
-        }
-        if (action.send_eos) {
-            std::lock_guard send_lock(send_mu_);
-            std::string err;
-            gwe::ipc::send_empty(client_fd_.get(), gwe::ipc::MsgType::Eos, err);
-        }
-    }
-
-    void handle_start_failure(const std::string& /*path*/, const std::string& err_msg) {
-        {
-            std::lock_guard send_lock(send_mu_);
-            std::string err;
-            gwe::ipc::send_string(client_fd_.get(), gwe::ipc::MsgType::Error, err_msg, err);
-        }
-
-        std::optional<std::string> next_video;
-        bool send_terminal_error = false;
-        bool send_eos = false;
-        {
-            std::lock_guard lock(state_mu_);
-            if (!playlist_active_) {
-                send_eos = true;
-            } else {
-                ++consecutive_start_failures_;
-                const std::size_t max_failures = std::max<std::size_t>(1, playlist_.videos().size());
-                if (consecutive_start_failures_ > max_failures) {
-                    playlist_.stop();
-                    playlist_active_ = false;
-                    send_terminal_error = true;
-                } else {
-                    const auto action = playlist_.on_error();
-                    if (action == gwe::daemon::PlaylistAction::Advance) {
-                        if (const auto* next = playlist_.current_video()) {
-                            next_video = *next;
-                        } else {
-                            playlist_.stop();
-                            playlist_active_ = false;
-                            send_eos = true;
-                        }
-                    } else {
-                        playlist_.stop();
-                        playlist_active_ = false;
-                        send_eos = true;
-                    }
-                }
-            }
-        }
-
-        if (next_video) {
-            std::string err;
-            if (!player_.start(*next_video, err)) {
-                // Recurse through the same bounded failure path.
-                handle_start_failure(*next_video, err);
-                return;
-            }
-            std::lock_guard lock(state_mu_);
-            if (playlist_active_) {
-                playlist_.on_video_started();
-            }
-            return;
-        }
-
-        if (send_terminal_error) {
-            std::lock_guard send_lock(send_mu_);
-            std::string err;
-            gwe::ipc::send_string(client_fd_.get(), gwe::ipc::MsgType::Error,
-                                  "all playlist items failed to play", err);
-            return;
-        }
-
-        if (send_eos) {
-            std::lock_guard send_lock(send_mu_);
-            std::string err;
-            gwe::ipc::send_empty(client_fd_.get(), gwe::ipc::MsgType::Eos, err);
-        }
-    }
+    static constexpr std::size_t kMaxInFlightFrames = 3;
 
     void handle_command(gwe::ipc::MsgType type, const std::vector<uint8_t>& payload) {
         std::string err;
         switch (type) {
             case gwe::ipc::MsgType::SetVideo: {
-                const std::string video(payload.begin(), payload.end());
-                if (video.empty()) {
-                    std::lock_guard lock(send_mu_);
-                    gwe::ipc::send_string(client_fd_.get(), gwe::ipc::MsgType::Error,
-                                          "empty video path", err);
-                    return;
-                }
-                {
-                    std::lock_guard lock(state_mu_);
-                    gwe::daemon::PlaylistConfig cfg;
-                    cfg.interval_seconds = 0;
-                    cfg.shuffle = false;
-                    cfg.loop_playlist = false;
-                    playlist_.set_config(cfg);
-                    playlist_.set_videos({video});
-                    playlist_active_ = false;  // manual single-video mode
-                    manual_video_ = video;
-                    consecutive_start_failures_ = 0;
-                }
+                current_video_.assign(payload.begin(), payload.end());
                 std::lock_guard lock(send_mu_);
                 gwe::ipc::send_empty(client_fd_.get(), gwe::ipc::MsgType::Ack, err);
                 break;
             }
             case gwe::ipc::MsgType::SetPlaylist: {
-                gwe::ipc::PlaylistMessage msg;
-                if (!gwe::ipc::decode_playlist_message(payload.data(), payload.size(), msg, err)) {
-                    std::lock_guard lock(send_mu_);
-                    gwe::ipc::send_string(client_fd_.get(), gwe::ipc::MsgType::Error, err, err);
-                    return;
-                }
-                {
-                    std::lock_guard lock(state_mu_);
-                    gwe::daemon::PlaylistConfig cfg;
-                    cfg.interval_seconds = msg.config.interval_seconds;
-                    cfg.shuffle = msg.config.shuffle != 0;
-                    cfg.loop_playlist = msg.config.loop_playlist != 0;
-                    playlist_.set_config(cfg);
-                    playlist_.set_videos(msg.videos);
-                    playlist_active_ = true;
-                    manual_video_.clear();
-                    consecutive_start_failures_ = 0;
-                }
                 std::lock_guard lock(send_mu_);
                 gwe::ipc::send_empty(client_fd_.get(), gwe::ipc::MsgType::Ack, err);
                 break;
             }
             case gwe::ipc::MsgType::Start: {
-                std::string video;
-                bool use_playlist = false;
-                {
-                    std::lock_guard lock(state_mu_);
-                    if (playlist_active_) {
-                        if (!playlist_.start() || !playlist_.current_video()) {
-                            std::lock_guard send_lock(send_mu_);
-                            gwe::ipc::send_string(client_fd_.get(), gwe::ipc::MsgType::Error,
-                                                  "playlist is empty", err);
-                            return;
-                        }
-                        video = *playlist_.current_video();
-                        use_playlist = true;
-                    } else {
-                        if (manual_video_.empty()) {
-                            std::lock_guard send_lock(send_mu_);
-                            gwe::ipc::send_string(client_fd_.get(), gwe::ipc::MsgType::Error,
-                                                  "no video set", err);
-                            return;
-                        }
-                        // Manual mode: single item, play once.
-                        gwe::daemon::PlaylistConfig cfg;
-                        cfg.interval_seconds = 0;
-                        cfg.shuffle = false;
-                        cfg.loop_playlist = false;
-                        playlist_.set_config(cfg);
-                        playlist_.set_videos({manual_video_});
-                        playlist_.start();
-                        playlist_active_ = false;
-                        video = manual_video_;
-                    }
+                if (current_video_.empty()) {
+                    std::lock_guard lock(send_mu_);
+                    gwe::ipc::send_string(client_fd_.get(), gwe::ipc::MsgType::Error, "no video set", err);
+                    return;
                 }
-
-                player_.stop();
+                session_id_.fetch_add(1);
                 {
-                    std::lock_guard lock(state_mu_);
-                    consecutive_start_failures_ = 0;
+                    std::lock_guard ilock(inflight_mu_);
+                    inflight_frames_.clear();
                 }
-                if (!player_.start(video, err)) {
-                    std::lock_guard send_lock(send_mu_);
+                if (!player_.start(current_video_, err)) {
+                    std::lock_guard lock(send_mu_);
                     gwe::ipc::send_string(client_fd_.get(), gwe::ipc::MsgType::Error, err, err);
                     return;
                 }
-                {
-                    std::lock_guard lock(state_mu_);
-                    playlist_.on_video_started();
-                    // Keep playlist_active_ as set above (true only for SetPlaylist mode).
-                    (void)use_playlist;
-                }
-                std::lock_guard send_lock(send_mu_);
+                std::lock_guard lock(send_mu_);
                 gwe::ipc::send_empty(client_fd_.get(), gwe::ipc::MsgType::Ack, err);
                 break;
             }
             case gwe::ipc::MsgType::Stop: {
                 player_.stop();
                 {
-                    std::lock_guard lock(state_mu_);
-                    playlist_.stop();
+                    std::lock_guard ilock(inflight_mu_);
+                    inflight_frames_.clear();
                 }
                 std::lock_guard lock(send_mu_);
                 gwe::ipc::send_empty(client_fd_.get(), gwe::ipc::MsgType::Ack, err);
+                break;
+            }
+            case gwe::ipc::MsgType::Shutdown: {
+                player_.stop();
+                {
+                    std::lock_guard ilock(inflight_mu_);
+                    inflight_frames_.clear();
+                }
+                {
+                    std::lock_guard lock(send_mu_);
+                    gwe::ipc::send_empty(client_fd_.get(), gwe::ipc::MsgType::Ack, err);
+                }
+                g_shutdown.store(true);
+                session_done_ = true;
                 break;
             }
             case gwe::ipc::MsgType::GetState: {
@@ -445,7 +253,12 @@ private:
                 break;
             }
             case gwe::ipc::MsgType::FrameRelease: {
-                // Acknowledges consumer finished reading the frame slot.
+                if (payload.size() == sizeof(gwe::ipc::FrameReleasePayload)) {
+                    gwe::ipc::FrameReleasePayload rel{};
+                    std::memcpy(&rel, payload.data(), sizeof(rel));
+                    std::lock_guard ilock(inflight_mu_);
+                    inflight_frames_.erase(rel.frame_id);
+                }
                 break;
             }
             default: {
@@ -458,19 +271,18 @@ private:
 
     gwe::UniqueFd client_fd_;
     std::mutex send_mu_;
-    std::mutex state_mu_;
-    std::string manual_video_;
-    bool playlist_active_ = false;
-    gwe::daemon::PlaylistController playlist_;
-    PendingAction pending_{};
-    std::size_t consecutive_start_failures_ = 0;
+    std::mutex inflight_mu_;
+    std::unordered_set<uint64_t> inflight_frames_;
+    std::atomic<uint32_t> session_id_{0};
+    bool session_done_ = false;
+    std::string current_video_;
     gwe::daemon::GStreamerPlayer player_;
 };
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string socket_path = "/tmp/gwe-daemon.sock";
+    std::string socket_path = default_socket_path();
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--socket" && i + 1 < argc) {

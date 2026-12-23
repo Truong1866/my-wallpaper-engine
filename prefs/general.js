@@ -9,6 +9,7 @@ export function buildGeneralPage(settings, ext) {
     });
 
     page.add(buildBehaviorGroup(settings));
+    page.add(buildAutoSwitchGroup(settings));
     page.add(buildSupportGroup(ext));
 
     return page;
@@ -63,6 +64,48 @@ function createSwitchRow(title, subtitle, settings, key) {
     row.activatable_widget = toggle;
 
     return row;
+}
+
+function buildAutoSwitchGroup(settings) {
+    const group = new Adw.PreferencesGroup({
+        title: "Auto Switch",
+        description: "Automatically rotate live wallpapers from your library",
+    });
+
+    group.add(createSwitchRow(
+        "Auto Switch Wallpaper",
+        "Automatically change wallpaper after the configured interval",
+        settings,
+        "auto-switch-enabled"
+    ));
+
+    const intervalRow = new Adw.SpinRow({
+        title: "Switch Interval (seconds)",
+        subtitle: "Time between automatic wallpaper changes (10 – 86400s)",
+        adjustment: new Gtk.Adjustment({
+            lower: 10,
+            upper: 86400,
+            step_increment: 10,
+            page_increment: 60,
+            value: settings.get_int("switch-interval-seconds"),
+        }),
+    });
+    settings.bind(
+        "switch-interval-seconds",
+        intervalRow,
+        "value",
+        Gio.SettingsBindFlags.DEFAULT
+    );
+    group.add(intervalRow);
+
+    group.add(createSwitchRow(
+        "Shuffle",
+        "Pick a random wallpaper instead of sequential order",
+        settings,
+        "shuffle-playlist"
+    ));
+
+    return group;
 }
 
 function buildSupportGroup(ext) {

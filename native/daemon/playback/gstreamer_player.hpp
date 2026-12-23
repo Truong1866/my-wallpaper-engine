@@ -10,6 +10,16 @@
 
 namespace gwe::daemon {
 
+enum class PlayerState {
+    Idle,
+    Starting,
+    Playing,
+    Stopping,
+    Stopped,
+    Ended,
+    Error,
+};
+
 struct FrameCallbacks {
     // Called on the player thread with borrowed DMA-BUF FD valid for the duration of the call.
     std::function<void(const DmaBufFrame& frame, uint64_t frame_id)> on_frame_ready;
@@ -30,7 +40,11 @@ public:
     bool start(const std::string& video_path, std::string& error);
     void stop() noexcept;
 
-    bool is_playing() const noexcept { return playing_.load(); }
+    PlayerState state() const noexcept { return state_.load(); }
+    bool is_playing() const noexcept {
+        const auto s = state_.load();
+        return s == PlayerState::Starting || s == PlayerState::Playing;
+    }
     uint64_t frames_sent() const noexcept { return frames_sent_.load(); }
 
 private:
@@ -39,7 +53,7 @@ private:
     FrameCallbacks callbacks_;
     std::thread worker_;
     std::atomic<bool> stop_requested_{false};
-    std::atomic<bool> playing_{false};
+    std::atomic<PlayerState> state_{PlayerState::Idle};
     std::atomic<uint64_t> frames_sent_{0};
 };
 
